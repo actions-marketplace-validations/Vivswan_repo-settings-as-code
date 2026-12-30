@@ -1,209 +1,228 @@
 /**
- * The `environments:` section's schema slice; root src/schema.ts composes
- * the SettingsFile property from it. Imports only zod and the leaf shared
- * helpers - never root schema.ts (a cycle whose top-level const evaluation
- * TDZ-crashes at import time).
+ * The `environments:` schema slice. Imports only zod and the leaf shared helpers, never root
+ * schema.ts: that cycle TDZ-crashes at import time on a top-level const.
+ *
+ * Every rule GitHub enforces on the PUT body, and every combination it accepts but never reads
+ * back, is refused here at parse time: both modes reject the document before any section writes.
+ * A plan() hook would fire mid-run, after earlier sections wrote.
  */
 
 import { z } from "zod";
-import { knobbed, SEALED_SECRET_VALUE_DOC, SECRET_NAME_DOC } from "../shared/schema-helpers.js";
 
-export const DeploymentBranchPolicyConfig = z
-  .object({
-    name: z
-      .string()
-      .describe(
-        'The name pattern branches or tags must match to deploy (e.g. "release/*"), the natural key.',
-      ),
-    // Checked as a plain string at runtime (the handler compares it against
-    // the live pattern): GitHub stays the authority on its values, and the
-    // published schema documents the upstream enum through the meta.
-    type: z
-      .string()
-      .optional()
-      .describe(
-        'What the pattern matches: "branch" (the upstream default) or "tag". Immutable on GitHub, so changing it is applied as delete plus recreate.',
-      )
-      .meta({ enum: ["branch", "tag"] }),
-  })
-  .describe(
-    "One custom deployment branch-policy pattern, matched by exact name. Extra fields pass through to the create call verbatim.",
-  )
-  .meta({ id: "DeploymentBranchPolicyConfig" });
+/** Environment names are case-insensitive on GitHub; the brand marks a name already folded to the key every lookup reads. */
+declare const environmentNameKey: unique symbol;
+
+export type EnvironmentKey = string & { readonly [environmentNameKey]: true };
+
+export function environmentKey(name: string): EnvironmentKey {
+  return name.toLowerCase() as EnvironmentKey;
+}
+
+import {
+  DEPLOYMENT_BRANCH_POLICY_TYPES,
+  DEPLOYMENT_REVIEWER_TYPES,
+  DeploymentBranchPolicyFlags,
+} from "../../generated/spec-enums.js";
+import { isPlainObject } from "../../plain-data.js";
+import {
+  conditional,
+  maxLength,
+  nestedKnobbed,
+  open,
+  pathSegmentName,
+  rule,
+  secretName,
+  variableConfig,
+} from "../shared/schema-helpers.js";
+
+/** GitHub's cap on wait_timer, in minutes (30 days). */
+const MAX_WAIT_TIMER_MINUTES = 43_200;
+
+/** GitHub's cap on required reviewers per environment. */
+const MAX_REVIEWERS = 6;
+
+/** GitHub's cap on pinned environments per repository. */
+export const MAX_PINNED_ENVIRONMENTS = 10;
+
+/** A branch pattern entry; an absent type is GitHub's own default, "branch". */
+export const DeploymentBranchPolicyConfig = open({
+  // COMPAT(v4): a key GitHub only reports (BRANCH_POLICY_REPORTED_KEYS in reported-keys.ts) still parses, rides the create POST, and is named by a note; delete the note and refuse the key here, the rule the actions section's reported-only sweep applies.
+  name: z.string(),
+  type: z.enum(DEPLOYMENT_BRANCH_POLICY_TYPES).optional(),
+}).meta({ id: "DeploymentBranchPolicyConfig" });
+
 export type DeploymentBranchPolicyConfig = z.infer<typeof DeploymentBranchPolicyConfig>;
 
 export const DeploymentProtectionRuleConfig = z
   .strictObject({
-    app: z
-      .string()
-      .describe(
-        'The slug of the GitHub App providing the gate (e.g. "my-gate-app"), the natural key.',
-      ),
+    app: z.string(),
   })
-  .describe(
-    "One custom deployment protection rule, matched by the slug of the GitHub App that provides it. No other key is accepted: the enable call sends only the App's resolved integration id, so an extra key would have no destination.",
-  )
   .meta({ id: "DeploymentProtectionRuleConfig" });
 export type DeploymentProtectionRuleConfig = z.infer<typeof DeploymentProtectionRuleConfig>;
 
-export const EnvironmentVariableConfig = z
-  .object({
-    name: z.string().describe("The variable name, the natural key (case-insensitive on GitHub)."),
-    value: z
-      .string()
-      .describe("The plain-text value; environment secrets are the place for secrets."),
-  })
-  .describe("One per-environment Actions variable, matched by case-insensitive name.")
-  .meta({ id: "EnvironmentVariableConfig" });
+export const EnvironmentVariableConfig = variableConfig("EnvironmentVariableConfig");
 export type EnvironmentVariableConfig = z.infer<typeof EnvironmentVariableConfig>;
 
 export const EnvironmentSecretConfig = z
   .strictObject({
-    name: z.string().describe(SECRET_NAME_DOC),
-    value: z.string().describe(SEALED_SECRET_VALUE_DOC),
+    name: secretName,
+    value: z.string(),
   })
-  .describe(
-    "One per-environment Actions secret, matched by case-insensitive name (GitHub stores secret names uppercase). Keys other than name and value are rejected: the API body is built from the sealed value alone, so an extra key would silently do nothing.",
-  )
   .meta({ id: "EnvironmentSecretConfig" });
 export type EnvironmentSecretConfig = z.infer<typeof EnvironmentSecretConfig>;
 
-/**
- * GitHub's hard cap on pinned environments per repository, shared by the
- * shape's upfront cap check and the environments handler's pin planning.
- */
-export const MAX_PINNED_ENVIRONMENTS = 10;
+// open() over the generated flags body, which only the section can mint (shared/schema-marks.ts); the descriptor's prose sits on the generated nullable and comes back through the meta.
+const DeploymentBranchPolicy = open(DeploymentBranchPolicyFlags.unwrap().shape)
+  .check(
+    rule((flags, refineCtx) => {
+      // GitHub accepts exactly one flag on: both true is a 422, and both false is a 422 too, since "any branch may
+      // deploy" is spelled `deployment_branch_policy: null`.
 
-export const EnvironmentConfig = z
-  .object({
-    name: z.string().describe("The environment name, the natural key."),
-    // A ROUTED SCALAR (see EnvironmentRoutedScalars), never part of the PUT
-    // body: the environments handler strips it and applies it through the
-    // GraphQL pin mutations after every PUT.
-    pinned: z
-      .boolean()
-      .optional()
-      .describe(
-        "Pin this environment on the repository home page's deployments sidebar (GraphQL-only; the REST environment PUT carries no pin field). Pin ORDER is the declaration order of the entries with `pinned: true` - together they must LEAD the repository's pinned list in that order, compared by rank (GitHub's live position numbers may carry holes after an unpin and are never read literally). `pinned: false` unpins; an entry without the key leaves its pin state untouched. Live pins on environments the settings file does not declare are never unpinned; when they sit among the declared ranks, apply moves them after the declared pins (surfaced as a note). GitHub allows at most 10 pinned environments, so more than 10 `pinned: true` entries are rejected upfront.",
-      ),
-    wait_timer: z.number().optional().describe("Minutes to wait before deployments proceed."),
-    prevent_self_review: z
-      .boolean()
-      .optional()
-      .describe("Whether the deployer may approve their own deployment."),
-    reviewers: z
-      .array(z.object({ type: z.enum(["User", "Team"]), id: z.number() }))
-      .optional()
-      .describe("Required reviewers by numeric user/team id."),
-    deployment_branch_policy: z
-      .object({
-        protected_branches: z.boolean().describe("Restrict to branches with protection rules."),
-        custom_branch_policies: z
-          .boolean()
-          .describe("Restrict to name patterns, declared under `deployment_branch_policies`."),
-      })
-      .nullable()
-      .optional()
-      .describe("Which branches may deploy; null clears the policy."),
-    deployment_branch_policies: knobbed(DeploymentBranchPolicyConfig)
-      .optional()
-      .describe(
-        "Custom deployment branch-policy patterns for this environment, reconciled only when this key is declared (an absent key leaves the live patterns untouched). Declaring it requires the sibling `deployment_branch_policy` to set `custom_branch_policies: true`; without the flag GitHub rejects every pattern write. A pattern's `type` is immutable on GitHub, so a declared type that differs from the live one is applied as delete plus recreate. Within a declared key, live patterns the entries do not declare are DELETED by default; the wrapped `{undeclared: keep, entries}` form keeps them as notes.",
-      ),
-    deployment_protection_rules: knobbed(DeploymentProtectionRuleConfig)
-      .optional()
-      .describe(
-        "Custom deployment protection rules for this environment, reconciled only when this key is declared (an absent key leaves the live rules untouched). Each rule is a GitHub App gate, declared by its App slug and resolved to the App's integration id at apply time; GitHub offers no update call, so the model is enable/disable only. Within a declared key, live rules the entries do not declare are KEPT by default - Apps can enable themselves as gates, and silently removing a deployment gate is security-relevant - and the wrapped `{undeclared: delete, entries}` form opts into disabling them.",
-      ),
-    variables: knobbed(EnvironmentVariableConfig)
-      .optional()
-      .describe(
-        "Actions variables for this environment, reconciled only when this key is declared (an absent key leaves the live variables untouched). Values are plain text by design - use environment secrets for anything sensitive. Within a declared `variables` key, live variables the entries do not declare are DELETED by default; the wrapped `{undeclared: keep, entries}` form keeps them as notes. Names match case-insensitively, as GitHub treats them.",
-      ),
-    secrets: knobbed(EnvironmentSecretConfig)
-      .optional()
-      .describe(
-        "Actions secrets for this environment, reconciled only when this key is declared (an absent key leaves the live secrets untouched). Each value is a whole-value `$NAME` reference to the action step's environment, never a literal, sealed client-side against the environment's public key; GitHub cannot return a value, so check mode verifies existence only and apply re-seals every declared value on each run. Within a declared `secrets` key, live secrets the entries do not declare are KEPT by default (their values are unrecoverable); the wrapped `{undeclared: delete, entries}` form opts into deletion.",
-      ),
-  })
-  .superRefine((entry, refineCtx) => {
-    // Secrets live under the plural `secrets` list; a singular entry-level
-    // `secret` would pass the loose runtime shape into the environment PUT
-    // body verbatim and configure nothing, so the misplacement is rejected
-    // by name (the webhooks entry-level `secret` pin precedent). Only the
-    // loosen()ed runtime shape can see the undeclared key - which is the
-    // only shape that ever parses documents.
-    if ((entry as Record<string, unknown>).secret !== undefined) {
+      // A raw flag beside its own shape issue is neither setting: two equal raw values (0 and 0, a YAML alias
+      // to one mapping) are not both false, nor both true.
+      if (
+        typeof flags.protected_branches !== "boolean" ||
+        typeof flags.custom_branch_policies !== "boolean" ||
+        flags.protected_branches !== flags.custom_branch_policies
+      ) {
+        return;
+      }
       refineCtx.addIssue({
         code: "custom",
-        path: ["secret"],
-        message:
-          "environment secrets belong under the entry's `secrets` list, not a singular `secret` key; here it would pass through to the environment PUT verbatim and configure nothing",
+        message: flags.protected_branches
+          ? "deployment_branch_policy sets both protected_branches and custom_branch_policies to true, which GitHub rejects: the two flags are mutually exclusive, so set exactly one of them to true"
+          : "deployment_branch_policy sets both protected_branches and custom_branch_policies to false, which GitHub rejects: GitHub spells 'any branch may deploy' as deployment_branch_policy: null, so write null",
       });
-    }
-    // The flag-pairing invariant lives HERE, in the shape, not in the
-    // section's validate hook: upfront document validation rejects the
-    // document in BOTH modes before ANY section writes. A hook-level check
-    // would fire only when this section runs (the apply-mode preflight
-    // ignores non-permission errors), after earlier sections already
-    // wrote - and the pattern POST itself would 404 only after the
-    // environment PUT landed, half-applying the run. The published schema
-    // mirrors it as the if/then stamped through this schema's meta.
-    if (entry.deployment_branch_policies === undefined) {
-      return;
-    }
-    if (entry.deployment_branch_policy?.custom_branch_policies !== true) {
-      refineCtx.addIssue({
-        code: "custom",
-        path: ["deployment_branch_policies"],
-        message: `the "${entry.name}" entry declares deployment_branch_policies, so it must also declare deployment_branch_policy with custom_branch_policies: true - GitHub rejects every pattern write while the flag is off`,
-      });
-    }
-  })
-  .describe("One deployment environment, matched by name.")
+    }),
+  )
+  .meta({
+    ...DeploymentBranchPolicyFlags.meta(),
+    ...conditional(
+      { properties: { protected_branches: { const: true } } },
+      { properties: { custom_branch_policies: { const: false } } },
+      { properties: { custom_branch_policies: { const: true } } },
+    ),
+  });
+
+/** One environment entry: the PUT body's keys, plus the routed scalar and the nested lists nested.ts strips before the PUT. */
+export const EnvironmentConfig = open({
+  // COMPAT(v4): a key GitHub only reports (ENVIRONMENT_REPORTED_KEYS in reported-keys.ts) still parses, rides the PUT, and is named by a note; delete the note and refuse the key here, the rule the actions section's reported-only sweep applies.
+  name: pathSegmentName("the name of an environment"),
+  // Routed (see EnvironmentRoutedScalars): stripped from the PUT body and applied through the
+  // GraphQL pin mutations after every PUT.
+  pinned: z.boolean().optional(),
+  wait_timer: z
+    .int("wait_timer is a whole number of minutes")
+    .min(0, "wait_timer cannot be negative; 0 declares the wait timer off")
+    .max(
+      MAX_WAIT_TIMER_MINUTES,
+      `GitHub caps wait_timer at ${MAX_WAIT_TIMER_MINUTES} minutes (30 days)`,
+    )
+    .optional(),
+  prevent_self_review: z.boolean().optional(),
+  reviewers: z
+    .array(open({ type: z.enum(DEPLOYMENT_REVIEWER_TYPES), id: z.number() }))
+    .check(
+      maxLength(
+        MAX_REVIEWERS,
+        `GitHub allows at most ${MAX_REVIEWERS} required reviewers per environment; keep ${MAX_REVIEWERS} or fewer entries`,
+      ),
+    )
+    .optional(),
+  deployment_branch_policy: DeploymentBranchPolicy.nullable().optional(),
+  deployment_branch_policies: nestedKnobbed(DeploymentBranchPolicyConfig).optional(),
+  deployment_protection_rules: nestedKnobbed(DeploymentProtectionRuleConfig).optional(),
+  variables: nestedKnobbed(EnvironmentVariableConfig).optional(),
+  secrets: nestedKnobbed(EnvironmentSecretConfig).optional(),
+})
+  .check(
+    rule((entry, refineCtx) => {
+      // A singular `secret` would ride the passthrough PUT verbatim and configure nothing. The type
+      // hides the key; the open() parse lets it reach here.
+      if ((entry as Record<string, unknown>).secret !== undefined) {
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["secret"],
+          message: `environment secrets belong under the entry's "secrets" list, not a singular "secret" key; here it would pass through to the environment PUT verbatim and configure nothing`,
+        });
+      }
+      // The name may be raw beside its own shape issue, and a bare rendering can throw on a mapping.
+      const who = typeof entry.name === "string" ? `the "${entry.name}" entry` : "this entry";
+      // The flag lives on the required-reviewers rule, and GitHub creates that rule only for a
+      // non-empty reviewer list: with none, the flag reads back false and drifts on every run. A
+      // reviewers value that is not a list is raw beside its own shape issue and declares nothing here.
+      const reviewers = entry.reviewers;
+      const noReviewers =
+        reviewers === undefined || (Array.isArray(reviewers) && reviewers.length === 0);
+      if (entry.prevent_self_review === true && noReviewers) {
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["prevent_self_review"],
+          message: `${who} declares prevent_self_review: true without reviewers; GitHub keeps the flag only on a required-reviewers rule, which needs at least one reviewer. Declare a reviewer, or write prevent_self_review: false`,
+        });
+      }
+      // Checked in the shape rather than the section's validate hook: both run before ANY section
+      // writes, and a refinement reports the pair at zod's own path beside the entry's other shape
+      // issues. Unchecked, the pattern POST would 404 only once the environment PUT had landed.
+      if (entry.deployment_branch_policies === undefined) {
+        return;
+      }
+      if (entry.deployment_branch_policy?.custom_branch_policies !== true) {
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["deployment_branch_policies"],
+          message: `${who} declares deployment_branch_policies, so it must also declare deployment_branch_policy with custom_branch_policies: true - GitHub rejects every pattern write while the flag is off`,
+        });
+      }
+    }),
+  )
   .meta({
     id: "EnvironmentConfig",
-    if: { required: ["deployment_branch_policies"] },
-    // biome-ignore lint/suspicious/noThenProperty: `then` is the JSON Schema conditional keyword paired with `if` above, not a thenable
-    then: {
-      required: ["deployment_branch_policy"],
-      properties: {
-        deployment_branch_policy: {
-          type: "object",
-          required: ["custom_branch_policies"],
-          properties: { custom_branch_policies: { const: true } },
+    allOf: [
+      conditional(
+        { required: ["deployment_branch_policies"] },
+        {
+          required: ["deployment_branch_policy"],
+          properties: {
+            deployment_branch_policy: {
+              type: "object",
+              required: ["custom_branch_policies"],
+              properties: { custom_branch_policies: { const: true } },
+            },
+          },
         },
-      },
-    },
+      ),
+      conditional(
+        { required: ["prevent_self_review"], properties: { prevent_self_review: { const: true } } },
+        { required: ["reviewers"], properties: { reviewers: { minItems: 1 } } },
+      ),
+    ],
   });
+
 export type EnvironmentConfig = z.infer<typeof EnvironmentConfig>;
 
-/**
- * The `environments:` document slice: the entry list plus the pinned-cap
- * invariant. The cap lives in the slice like the flag pairing above: upfront
- * document validation rejects the document in BOTH modes before ANY section
- * writes, where a hook-level check would fire only mid-run.
- */
-export const EnvironmentsConfig = z.array(EnvironmentConfig).superRefine((entries, refineCtx) => {
-  const pinnedIndexes = entries.flatMap((entry, index) => (entry.pinned === true ? [index] : []));
-  if (pinnedIndexes.length > MAX_PINNED_ENVIRONMENTS) {
-    refineCtx.addIssue({
-      code: "custom",
-      path: [pinnedIndexes[MAX_PINNED_ENVIRONMENTS] as number, "pinned"],
-      message: `the settings file declares ${pinnedIndexes.length} environments with pinned: true, but GitHub allows at most ${MAX_PINNED_ENVIRONMENTS} pinned environments per repository. Declare pinned: true on at most ${MAX_PINNED_ENVIRONMENTS} entries`,
-    });
-  }
-});
+export const EnvironmentsConfig = z.array(EnvironmentConfig).check(
+  rule((entries, refineCtx) => {
+    // An entry may be raw beside its own shape issue (see ../shared/raw-values.ts); it declares no pin.
+    const pinnedIndexes = entries.flatMap((entry, index) =>
+      isPlainObject(entry) && entry.pinned === true ? [index] : [],
+    );
+    if (pinnedIndexes.length > MAX_PINNED_ENVIRONMENTS) {
+      refineCtx.addIssue({
+        code: "custom",
+        path: [pinnedIndexes[MAX_PINNED_ENVIRONMENTS] as number, "pinned"],
+        message:
+          `the settings file declares ${pinnedIndexes.length} environments with pinned: true, but GitHub allows at most ` +
+          `${MAX_PINNED_ENVIRONMENTS} pinned environments per repository. Declare pinned: true on at most ${MAX_PINNED_ENVIRONMENTS} entries`,
+      });
+    }
+  }),
+);
 
 /**
- * The per-environment keys ROUTED to their own API operations instead of the
- * environment PUT body - each is a scalar the PUT does not accept, applied
- * through a dedicated call after the PUT. This type is where routed-ness
- * is DECLARED: environments' index.ts pins its ROUTED_SCALAR_KEYS strip list
- * to these keys in both directions (the NESTED_KEYS lockstep pattern), so a
- * key added here without strip handling - or stripped without being declared
- * here - fails to compile. A routed scalar belongs here, never among the
- * plain EnvironmentConfig fields, or it would ride the passthrough PUT
- * verbatim and configure nothing.
+ * Where routed-ness is DECLARED: a key here is a scalar the environment PUT does not accept,
+ * applied through its own call after the PUT. nested.ts pins its ROUTED_SCALAR_KEYS strip list to
+ * these keys in both directions; a routed scalar left among the plain EnvironmentConfig fields
+ * would ride the passthrough PUT verbatim and configure nothing.
  */
 export type EnvironmentRoutedScalars = Pick<EnvironmentConfig, "pinned">;

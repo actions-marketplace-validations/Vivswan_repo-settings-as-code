@@ -1,41 +1,44 @@
 /**
- * Harness-wide identity constants: the admin/self repo the runner runs as
- * (GITHUB_REPOSITORY) and the login the mock's GET /user reports. The mock's
- * self carve-out, the generators' redaction model, and the runner's child
- * environment all key on these exact strings, so every consumer imports them
- * from here instead of restating the literals.
- *
- * Scenario .yml fixtures cannot import a module, so the curated scenarios
- * that seed these strings (e.g. the multi-report issue-reuse pair) still
- * spell them out; a scenario-load check in the harness pins the marker-label
- * fixture data the same way.
+ * The mock's self carve-out, the generators' redaction model, and the runner's child environment all key on
+ * these exact strings. Scenario .yml fixtures cannot import them, so the curated scenarios that seed them spell them out.
  */
 
+import { join } from "node:path";
+import { ROOT } from "../root.js";
+
+/** Where the runner dumps a failing scenario's replay bundle; workflow yaml spells the path by hand, and test/workflows/nightly-workflows.test.ts holds it to this. */
+export const ARTIFACTS_DIR = join(ROOT, "test", "e2e", ".artifacts");
+
+/** The owner half of the admin slug; the generators spell it into every target slug they mint. */
 export const ADMIN_OWNER = "e2e-owner";
+
+/** The name half of the admin slug. */
 export const ADMIN_REPO = "e2e-repo";
+
+/** The repository a single-repo run targets and a multi-repo run runs from (its GITHUB_REPOSITORY), so a multi target with this slug is never redacted. */
 export const ADMIN_SLUG = `${ADMIN_OWNER}/${ADMIN_REPO}`;
 
-/** The token user GET /user reports; the report module reads only `login`. */
+/** The creator the mock stamps on issues the report channel creates; the action never reads it. */
 export const TOKEN_USER_LOGIN = "e2e-token-user";
 
-/**
- * The inert token every e2e child run authenticates with (INPUT_TOKEN). The
- * one constant is both what the runner's childEnv feeds the action and what
- * its centralized leak sweep hunts on every public surface, so the
- * token-leak invariant can never drift from the token actually in use. The
- * literal must not be a substring of any other harness identity constant a
- * run may legitimately render (TOKEN_USER_LOGIN very nearly was), or the
- * sweep would false-positive on the fixture; the disjointness test in
- * foundation.test.ts enforces that.
- */
+/** Both what childEnv feeds the action and what the leak sweep hunts on every public surface; it may be a substring of no other identity constant a run renders (TOKEN_USER_LOGIN nearly was), and foundation.test.ts pins that. */
 export const E2E_TOKEN = "e2e-inert-token";
 
-/**
- * The marker every mock-originated contract-violation reply carries in its
- * message, so the runner and the OpenAPI validator can tell the mock's own
- * loud failures from GitHub-shaped error bodies. Single-sourced here, in the
- * harness's dependency-free identity module, so the validator can read it
- * without any runtime edge into the mock pipeline (validate.ts used to keep
- * a deliberately unlinked copy for exactly that isolation).
- */
+/** Marks the mock's own contract-violation replies apart from GitHub-shaped error bodies; lives here so validate.ts reads it without a runtime edge into the mock. */
 export const VIOLATION_PREFIX = "E2E MOCK VIOLATION:";
+
+/** The files the runner itself keeps at the root of the child's working directory; a snapshot destination may not start with one, or the run would overwrite it or the dir form's walk would collect it. */
+export const RUNNER_ROOT_FILES = {
+  settings: "settings.yml",
+  output: "output.txt",
+  summary: "summary.md",
+  rendered: "rendered.yml",
+  defaults: "defaults.yml",
+} as const;
+
+/** The mode: render layer files, layerFile(i), reserved beside the root files for the same reason. */
+export const LAYER_FILE_PREFIX = "layer-";
+
+export function layerFile(index: number): string {
+  return `${LAYER_FILE_PREFIX}${index}.yml`;
+}

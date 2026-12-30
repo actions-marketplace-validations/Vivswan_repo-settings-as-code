@@ -1,0 +1,34 @@
+# The available-Apps read is gated by the Administration permission (a
+# per-endpoint override): with Environments granted and the Actions-gated
+# rules list readable, the existing environment's missing rule resolves its
+# App at plan time, so check mode meets the denial before any write could.
+# The denial advice asks for "Administration" at WRITE level even though the
+# failing call is a read: the enable and disable writes share that permission,
+# so read-level advice would just fail again one grant later.
+name: environment-protection-rules-read-denied
+settings:
+  environments:
+    - name: production
+      deployment_protection_rules:
+        - app: deploy-gate
+inputs:
+  mode: check
+denial_style: fine_grained
+live_state:
+  environments:
+    production:
+      name: production
+      protection_rules: []
+token_permissions:
+  environments: write
+  actions: read
+  administration: none
+expect:
+  exit_code: 1
+  result: failed
+  outcomes:
+    environments: failed
+  never:
+    - "POST /repos/{repo}/environments/production/deployment_protection_rules"
+  stdout_contains:
+    - '"Administration" (read and write)'

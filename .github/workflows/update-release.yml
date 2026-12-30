@@ -1,0 +1,120 @@
+# The update stage of the release pipeline: repo-owned, called by the managed ci.yml between release-please
+# cutting the DRAFT release and the attested publish. release-please names the draft source-vX.Y.Z and creates that
+# tag, the marker, on the merge commit on main (release-please-config.json: `draft`, `force-tag-creation`, component
+# `source`); it finds its previous release by it. This hook mints the tags a user pins: main is source-only, so each
+# points at a packaged commit, the merge commit's child carrying its build (the topology is in
+# .github/scripts/release-pipeline/tags.ts).
+#
+#   resolve-source -> the handed source-vX.Y.Z parsed ONCE into vX.Y.Z, and the merge commit read from the draft's target commitish
+#   package        -> the marker held to the merge commit, then its packaged commit found or minted under its build tag, vX.Y.Z minted there ONCE, latest moved forward
+#   retag-major    -> move vX there (forward only), then upload bundle and schema to the draft (a published release freezes its assets)
+#   verify-release -> confirm the draft's assets, then give the draft vX.Y.Z as its tag and title; the managed publish stage attests and publishes it
+#
+# Only ci.yml reaches this workflow, with the tag release-please just cut from its own merged PR, so a hand-edited
+# manifest never mints a tag. A rerun of the failed jobs converges: once a NEWER release shipped, the major stays on
+# it. The draft answers to source-vX.Y.Z until the rename, to vX.Y.Z after. The npm publish is not this hook's: the
+# managed ci.yml's npm-latest leg runs after it, through the platform's npm module.
+
+# Finishing a dead run by hand (prefer re-running its FAILED jobs: a hand run has no attestation.json, a packaged
+# commit it mints carries no run trailer, and only ci.yml's OIDC identity may publish to npm). NEVER rename or
+# publish the draft before `package` has minted the tag: GitHub creates a missing vX.Y.Z on main when the draft publishes.
+#   git checkout <merge sha>                    (the draft's target commitish)
+#   bun install --frozen-lockfile --ignore-scripts && bun run build
+#   TAG=vX.Y.Z GITHUB_SHA=<merge sha> bun .github/scripts/release-pipeline.ts package
+#   TAG=vX.Y.Z GITHUB_SHA=<merge sha> bun .github/scripts/release-pipeline.ts retag-major
+#   gh release upload source-vX.Y.Z lib/settings.schema.json lib/index.js --clobber
+#   MARKER=source-vX.Y.Z TAG=vX.Y.Z bun .github/scripts/release-pipeline.ts rename-draft
+#   gh release edit vX.Y.Z --draft=false
+
+name: Update Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag release-please cut the draft under, source-vX.Y.Z (the marker, on the merge commit)
+        required: true
+        type: string
+
+jobs:
+  package-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # Tag pushes, and the packaged commit when post-green did not mint it: a packaged commit changes no workflow
+      # file against its parent, so the default token needs no workflows grant. Also what makes the draft visible to gh.
+      contents: write
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      # The run's own head, on main, supplies the script that resolves the release; the checkout below replaces it
+      # with the release's source.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          install: "false"
+      # The release's identity is the draft's target commitish, where release-please recorded the merge commit it cut.
+      - name: Resolve the release's merge commit from the draft
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MARKER: ${{ inputs.tag }}
+        run: bun .github/scripts/release-pipeline.ts resolve-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          # The script proves the merge commit sits on main, compares it with latest's source (latest only moves forward), and on a
+          # new version tag names the build tag by the commit's position; a shallow checkout can do none of that.
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - name: Build the bundle, the schema, and the library
+        run: bun run build
+      # Both paths (mint, or byte-verify on a rerun) leave the worktree bundle equal to the tagged one, which the
+      # upload below relies on.
+      - name: Create or verify the version tag on the build commit
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: GITHUB_SHA="$SOURCE_SHA" bun .github/scripts/release-pipeline.ts package
+      - name: Move the major tag to the packaged commit
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: GITHUB_SHA="$SOURCE_SHA" bun .github/scripts/release-pipeline.ts retag-major
+      - name: Upload the packaged artifacts to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: ${{ inputs.tag }}
+        run: gh release upload "$MARKER" lib/settings.schema.json lib/index.js --clobber
+
+  verify-release:
+    needs: [package-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # drafts are visible to gh under write alone, and the last step edits the draft
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          install: "false"
+      # Publishing freezes the asset list, so an incomplete one must stop here while the release is still a draft
+      # (v2.0.0 shipped assetless exactly this way). attestation.json is the managed publish stage's asset, attached
+      # after this job, so the check ignores it.
+      - name: Confirm the release carries both packaged assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MARKER: ${{ inputs.tag }}
+        run: bun .github/scripts/release-pipeline.ts verify-assets
+      # The hook's last write to the draft, after the mint: the managed publish stage publishes the draft under the
+      # tag it carries, and GitHub creates a tag origin lacks on main, at the draft's target.
+      - name: Give the draft the version tag as its tag and title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MARKER: ${{ inputs.tag }}
+          TAG: ${{ needs.package-release.outputs.tag }}
+        run: bun .github/scripts/release-pipeline.ts rename-draft

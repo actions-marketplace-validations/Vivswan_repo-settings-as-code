@@ -1,0 +1,175 @@
+sections_table:
+  endpoints: >-
+    actions permissions + selected-actions + workflow token + access level + artifact/log retention
+    + cache limits + OIDC subject claim + fork PR policies
+  notes: >-
+    keys with their own sub-endpoint route there; everything else rides the base permissions PUT
+    verbatim
+coverage:
+  - area: "[Actions permissions](https://docs.github.com/en/rest/actions/permissions)"
+    endpoints: [getPermissions, putPermissions]
+    notes:
+      - >-
+        Covers enabled, allowed_actions, sha_pinning_required, and any base-permission field GitHub
+        adds; the keys with a sub-endpoint of their own have rows below.
+      - >-
+        Key routing (src/sections/actions/index.ts): a key with its own sub-endpoint routes there,
+        EVERYTHING else rides the base PUT .../actions/permissions verbatim.
+      - >-
+        Whenever any base-permissions key is present in that PUT body, an undeclared `enabled` is
+        defaulted to `true` (declaring a permissions field implies Actions are on).
+      - >-
+        RISK: a key GitHub adds that belongs on a NEW sub-endpoint gets routed to the base PUT where
+        GitHub ignores it; audit the routing whenever GitHub adds a permissions sub-endpoint.
+      - >-
+        Fields a GET reports that its PUT does not take (selected_actions_url,
+        artifact_and_log_retention.maximum_allowed_days, oidc_customization_sub.sub_claim_prefix) are
+        refused when the file is parsed, since a declared value could only diff against live and
+        re-PUT on every run.
+      - >-
+        Snapshot reads every endpoint back onto its key (the allowlist only under the selected policy;
+        the reported-only fields fall away); a sub-endpoint the token cannot read, such as the OIDC
+        template under a token without the Actions permission, is noted and left out under
+        on-missing-permission: warn and fails the section under fail.
+  - area: >-
+      [Allowed actions and reusable
+      workflows](https://docs.github.com/en/rest/actions/permissions#set-allowed-actions-and-reusable-workflows-for-a-repository)
+    keys: selected_actions
+    endpoints: [getSelected, putSelected]
+    notes:
+      - >-
+        selected_actions -> PUT .../permissions/selected-actions; the allowlist body is closed to its
+        three documented keys, since that PUT has no unrecognized-key note to catch a typo.
+      - "selected_actions with no allowed_actions infers allowed_actions: selected."
+  - area: >-
+      [Workflow token
+      permissions](https://docs.github.com/en/rest/actions/permissions#set-default-workflow-permissions-for-a-repository)
+    keys: default_workflow_permissions, can_approve_pull_request_reviews
+    endpoints: [getWorkflow, putWorkflow]
+    notes:
+      - >-
+        The two known workflow-token keys, the default permissions and can_approve_pull_request_reviews,
+        route to PUT .../actions/permissions/workflow.
+  - area: >-
+      [Workflow access
+      level](https://docs.github.com/en/rest/actions/permissions#set-the-level-of-access-for-workflows-outside-of-the-repository)
+    keys: access_level
+    endpoints: [getAccess, putAccess]
+    notes:
+      - access_level -> PUT .../permissions/access (private repositories only).
+  - area: >-
+      [Artifact and log
+      retention](https://docs.github.com/en/rest/actions/permissions#set-artifact-and-log-retention-settings-for-a-repository)
+    keys: artifact_and_log_retention
+    endpoints: [getRetention, putRetention]
+    notes:
+      - >-
+        artifact_and_log_retention -> PUT .../permissions/artifact-and-log-retention (body {days},
+        verbatim).
+  - area: "[Cache limits](https://docs.github.com/en/rest/actions/cache)"
+    keys: cache
+    endpoints: [getCacheRetention, putCacheRetention, getCacheStorage, putCacheStorage]
+    notes:
+      - >-
+        cache.max_cache_retention_days -> PUT .../actions/cache/retention-limit and
+        cache.max_cache_size_gb -> PUT .../actions/cache/storage-limit; each limit is its own
+        single-field endpoint, so unrecognized cache keys are rejected.
+      - >-
+        A 403 on the cache endpoints can mean an org- or enterprise-managed policy rather than a
+        missing grant.
+  - area: "[OIDC subject claim customization](https://docs.github.com/en/rest/actions/oidc)"
+    keys: oidc_customization_sub
+    endpoints: [getOidcSub, putOidcSub]
+    notes:
+      - >-
+        oidc_customization_sub -> GET/PUT .../actions/oidc/customization/sub (201 on write); it needs
+        the "Actions" PAT permission instead of Administration, and include_claim_keys is compared
+        positionally because claim-key order defines the subject format.
+  - area: >-
+      [Fork PR contributor
+      approval](https://docs.github.com/en/rest/actions/permissions#set-fork-pr-contributor-approval-permissions-for-a-repository)
+    keys: fork_pr_contributor_approval
+    endpoints: [getForkPrApproval, putForkPrApproval]
+    notes:
+      - >-
+        fork_pr_contributor_approval -> GET/PUT .../permissions/fork-pr-contributor-approval (the
+        approval_policy object, verbatim).
+  - area: >-
+      [Private-repo fork PR
+      workflows](https://docs.github.com/en/rest/actions/permissions#set-private-repo-fork-pr-workflow-settings-for-a-repository)
+    keys: fork_pr_workflows_private_repos
+    endpoints: [getForkPrPrivate, putForkPrPrivate]
+    notes:
+      - >-
+        fork_pr_workflows_private_repos -> GET/PUT .../permissions/fork-pr-workflows-private-repos;
+        only run_workflows_from_fork_pull_requests is required, as in the request body.
+      - >-
+        The pair is documented for private repositories, so a denial on it can also mean the
+        repository is public.
+schema:
+  SettingsFile.actions: GitHub Actions permissions for the repository.
+  ActionsConfig: GitHub Actions settings, routed to the right endpoint by key.
+  ActionsConfig.enabled: "PUT /repos/{r}/actions/permissions: whether Actions runs at all."
+  ActionsConfig.allowed_actions: Which actions may run; "selected" pairs with selected_actions below.
+  ActionsConfig.sha_pinning_required: Whether actions must be pinned to a full-length commit SHA.
+  ActionsConfig.selected_actions: >-
+    PUT /repos/{r}/actions/permissions/selected-actions (allowed_actions: selected): the allowlist,
+    e.g. { github_owned_allowed: true, patterns_allowed: [octocat/*] }. Only the three documented
+    keys are accepted, so a misspelled one is refused instead of re-sent on every run.
+  ActionsConfig.selected_actions.patterns_allowed: >-
+    Patterns naming the actions and reusable workflows allowed to run, e.g. octocat/hello-world@v2
+    or octocat/*; GitHub applies them to public repositories only.
+  ActionsConfig.default_workflow_permissions: "PUT /repos/{r}/actions/permissions/workflow: the default GITHUB_TOKEN grant."
+  ActionsConfig.can_approve_pull_request_reviews: Whether workflows may approve pull request reviews.
+  ActionsConfig.access_level: PUT /repos/{r}/actions/permissions/access (private repositories only)
+  ActionsConfig.artifact_and_log_retention: >-
+    PUT /repos/{r}/actions/permissions/artifact-and-log-retention: how many days artifacts and
+    workflow logs are kept, e.g. { days: 90 }. The body passes through verbatim, so future fields
+    GitHub adds work unchanged, and a key the GET never echoes is noted at check time as never
+    converging; maximum_allowed_days, which the GET reports and the PUT does not take, is refused.
+  ActionsConfig.artifact_and_log_retention.days: How many days artifacts and workflow logs are kept; a whole number of days within the plan's maximum.
+  ActionsConfig.cache: >-
+    Actions cache limits, each key routed to its own endpoint: max_cache_retention_days -> PUT
+    /repos/{r}/actions/cache/retention-limit, max_cache_size_gb -> PUT
+    /repos/{r}/actions/cache/storage-limit. Keys other than these two are rejected (each limit has
+    its own single-field endpoint, so an extra key could only be a typo).
+  ActionsConfig.cache.max_cache_retention_days: How many days an unused cache entry is kept before GitHub evicts it.
+  ActionsConfig.cache.max_cache_size_gb: The total cache storage the repository may use, in GB.
+  ActionsConfig.oidc_customization_sub: >-
+    PUT /repos/{r}/actions/oidc/customization/sub: the OIDC subject claim template for this
+    repository's workflow tokens, e.g. { use_default: false, include_claim_keys: [repo, context] },
+    an endpoint pair that needs the "Actions" PAT permission rather than Administration. A list
+    under use_default: true is refused, since GitHub ignores it; so is sub_claim_prefix, which only
+    the GET reports. Other keys pass through verbatim, and one the GET never echoes is noted at
+    check time as never converging.
+  ActionsConfig.oidc_customization_sub|0.use_default: "true: GitHub's default subject claim format; this variant carries no claim-key list."
+  ActionsConfig.oidc_customization_sub|0.use_immutable_subject: >-
+    Switch the whole subject to the stable repository-ID-based format; omitted, the organization
+    setting or the repository's creation date decides, and only a declared value is compared.
+  ActionsConfig.oidc_customization_sub|1.use_default: "false: a custom template, joined from include_claim_keys."
+  ActionsConfig.oidc_customization_sub|1.include_claim_keys: >-
+    The claim keys the custom subject joins, in order (e.g. repo, context); each is unique and holds
+    only letters, digits, and underscores. Claim-key ORDER defines the subject format, so check mode
+    compares a declared list positionally; an omitted list opts into the organization template and
+    is not compared.
+  ActionsConfig.oidc_customization_sub|1.use_immutable_subject: >-
+    Switch the whole subject to the stable repository-ID-based format; omitted, the organization
+    setting or the repository's creation date decides, and only a declared value is compared.
+  ActionsConfig.fork_pr_contributor_approval: >-
+    PUT /repos/{r}/actions/permissions/fork-pr-contributor-approval: when workflows triggered by
+    fork pull requests need a maintainer's approval before they run, e.g. { approval_policy:
+    first_time_contributors }. The policies GitHub accepts are
+    first_time_contributors_new_to_github, first_time_contributors, and all_external_contributors;
+    any other value is refused when the file is parsed. The body passes through verbatim, so future
+    fields GitHub adds work unchanged, and a key the GET never echoes is noted at check time as
+    never converging.
+  ActionsConfig.fork_pr_contributor_approval.approval_policy: >-
+    Which fork contributors need a maintainer's approval before their workflows run:
+    first_time_contributors_new_to_github, first_time_contributors, or all_external_contributors.
+  ActionsConfig.fork_pr_workflows_private_repos: >-
+    PUT /repos/{r}/actions/permissions/fork-pr-workflows-private-repos: whether pull requests from
+    forks may run workflows on this private repository, and what those workflows receive. Only
+    run_workflows_from_fork_pull_requests is required; GitHub does not document whether the PUT
+    preserves an omitted toggle, so declare all four. Other keys pass through verbatim, and one the
+    GET never echoes is noted at check time as never converging.
+  ActionsConfig.fork_pr_workflows_private_repos.send_write_tokens_to_workflows: Whether those workflows receive a GITHUB_TOKEN with write permissions.

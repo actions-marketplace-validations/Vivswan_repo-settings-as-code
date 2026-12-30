@@ -1,0 +1,81 @@
+sections_table:
+  endpoints: hooks CRUD + hook config sub-endpoint
+  notes: >-
+    one hook per `config.url`, the natural key; `config.secret` takes a `$NAME` reference and is
+    re-sent every run
+coverage:
+  - area: "[Webhooks](https://docs.github.com/en/rest/repos/webhooks)"
+    endpoints: [list, create, update, updateConfig, remove]
+    notes:
+      - >-
+        GET/POST /repos/{owner}/{repo}/hooks, PATCH/DELETE .../hooks/{hook_id}, and PATCH
+        .../hooks/{hook_id}/config.
+      - >-
+        At most ONE web hook per config.url (the natural key); two live hooks under one url fail
+        loudly, and a changed url is a NEW hook (the old one turns _undeclared: kept and noted by
+        default, deleted under `_undeclared: delete`).
+      - >-
+        A legacy service hook (name other than "web") or a hook without a config.url is outside the
+        section: plan neither matches nor deletes it, snapshot notes it.
+      - >-
+        Config-field drift goes through the config sub-endpoint, which updates named fields without
+        the general PATCH's whole-config replacement, so a live secret the file does not declare is
+        never removed; events/active drift rides the general PATCH with no config key.
+      - >-
+        config.secret is declared as a whole-value `$NAME` reference resolved from the step env at
+        apply time ([secrets and vaults](secrets-and-vaults.md)); GitHub echoes a live secret as
+        "********", so check mode verifies everything except the secret (a cannot-verify note) and
+        apply re-sends the declared secret every run so rotations propagate.
+      - >-
+        A declared entry key the GET reports and neither the POST nor the general PATCH takes (type,
+        id, updated_at, created_at, url, test_url, ping_url, deliveries_url, last_response) draws a
+        note in check and in apply, whatever its value and with or without a live hook: on a live hook
+        a value that differs from the live one drifts on every check, and its update re-runs on every
+        apply.
+      - >-
+        With no live hook such a key rides the create POST, whose body takes no key outside its own,
+        so GitHub answers 422 and the section fails beside the note.
+      - >-
+        insecure_ssl compares number and string spellings as equal (GitHub stores strings); events
+        compare as a set.
+      - >-
+        Hook urls appear in drift and change lines on purpose: they are configuration, not credentials
+        (the secret is the masked part).
+      - >-
+        Snapshot reads the hooks back as entries under the keep default, a set secret as a
+        `$SECRET_WEBHOOK_<id>` reference with a note to export it.
+schema:
+  SettingsFile.webhooks: >-
+    Repository webhooks, managed one per config.url; undeclared hooks are kept by default and
+    surfaced as notes, since integrations create their own hooks (the wrapped form can set
+    `_undeclared: delete`).
+  WebhookConfig: >-
+    One repository webhook, matched to the live repo by config.url. Hook URLs are configuration, not
+    credentials: they appear in drift lines and notes on purpose. The secret never does.
+  WebhookConfig.name: >-
+    GitHub's hook name; "web" is the only value modern hooks take, so anything else is rejected.
+  WebhookConfig.config: The delivery settings; config.url is the natural key.
+  WebhookConfig.events: >-
+    Events that trigger deliveries, compared order-insensitively; GitHub defaults a new hook to
+    ["push"]. Each name is one GitHub delivers to repository webhooks, or "*" for every event;
+    anything else is refused at parse time, since GitHub would 422 it at apply time. The accepted
+    names come from GitHub's webhooks OpenAPI description, pinned through the
+    @octokit/openapi-webhooks package, so an event GitHub adds is accepted once a release bumps
+    that package.
+  WebhookConfig.active: Whether deliveries fire; GitHub defaults a new hook to true.
+  WebhookDeliveryConfig: A webhook's `config` mapping, sent to the config sub-endpoint on update.
+  WebhookDeliveryConfig.url: >-
+    The delivery URL, the natural key: a changed url declares a NEW hook (the old one becomes
+    undeclared). Must be an absolute URL; GitHub refuses anything else.
+  WebhookDeliveryConfig.content_type: >-
+    Payload encoding: exactly "json" or "form" (GitHub's default); other spellings such as "JSON" or
+    a MIME type are refused at parse time.
+  WebhookDeliveryConfig.secret: >-
+    The shared delivery secret, as a whole-value `$NAME` reference to an environment variable on the
+    action step (never a literal: settings files are committed plaintext). Resolved at apply time;
+    GitHub echoes it back as "********", so check mode cannot verify it and apply re-sends it on
+    every run so rotations propagate.
+  WebhookDeliveryConfig.insecure_ssl: >-
+    Whether to skip TLS verification: "0" (verify) or "1" (skip), as the string or the number;
+    GitHub stores the string, and any other spelling is refused at parse time.
+  WebhookDeliveryConfig.*: Future config fields pass through verbatim.

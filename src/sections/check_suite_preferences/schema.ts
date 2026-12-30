@@ -1,32 +1,48 @@
-/**
- * The `check_suite_preferences:` section's schema slice and its
- * AutoTriggerCheckConfig helper; root src/schema.ts composes the
- * SettingsFile property from it.
- */
+/** The `check_suite_preferences:` section's schema slice; root src/schema.ts composes the SettingsFile property from it. */
 
 import { z } from "zod";
+import { isPlainObject } from "../../plain-data.js";
+import { open, rule } from "../shared/schema-helpers.js";
 
-const AutoTriggerCheckConfig = z
-  .object({
-    app_id: z.int().describe("The id of the GitHub App the preference applies to."),
-    setting: z
-      .boolean()
-      .describe(
-        "Whether pushes automatically create check suites for this app; GitHub defaults each app to true.",
-      ),
-  })
-  .describe("One per-app auto-trigger toggle. Extra fields pass through verbatim.")
-  .meta({ id: "AutoTriggerCheckConfig" });
+const APP_ID_RULE =
+  "a GitHub App id is a positive integer (the App's settings page shows it); GitHub has no app 0 and rejects fractions";
+const AppId = z.int(APP_ID_RULE).positive(APP_ID_RULE);
+
+const AutoTriggerCheckConfig = open({
+  app_id: AppId,
+  setting: z.boolean(),
+}).meta({ id: "AutoTriggerCheckConfig" });
 
 export const CheckSuitePreferencesConfig = z
   .looseObject({
-    auto_trigger_checks: z
-      .array(AutoTriggerCheckConfig)
-      .describe("Per-app toggles for whether pushes automatically create check suites."),
+    auto_trigger_checks: z.array(AutoTriggerCheckConfig),
   })
-  .catchall(z.unknown().describe("Future preference fields pass through verbatim."))
-  .describe(
-    "PATCH /repos/{r}/check-suites/preferences, sent verbatim. Write-only upstream: GitHub exposes no read endpoint for these preferences, so check mode cannot verify them and apply re-asserts the declared preferences on every run.",
+  .check(
+    rule((declared, refineCtx) => {
+      // GitHub keeps whichever entry for an app it reads last, on every run, and no read endpoint exists to show the other
+      // one lost; the file contradicts itself, so the pair is refused here. An entry whose app_id failed the bound still
+      // arrives (zod continues past it), so a document with both faults reports both. The list or an entry may be raw
+      // beside its own shape issue (see ../shared/raw-values.ts): a non-list holds no entries, and an entry without a
+      // numeric app_id names no app.
+      const firstAt = new Map<number, number>();
+      const entries: unknown = declared.auto_trigger_checks;
+      (Array.isArray(entries) ? entries : []).forEach((entry: unknown, index) => {
+        if (!isPlainObject(entry) || typeof entry.app_id !== "number") {
+          return;
+        }
+        const { app_id } = entry;
+        const first = firstAt.get(app_id);
+        if (first === undefined) {
+          firstAt.set(app_id, index);
+          return;
+        }
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["auto_trigger_checks", index, "app_id"],
+          message: `repeats app_id ${app_id} from auto_trigger_checks[${first}]; GitHub would keep whichever entry it reads last and nothing reads the result back, so declare one entry per app`,
+        });
+      });
+    }),
   )
   .meta({ id: "CheckSuitePreferencesConfig" });
 export type CheckSuitePreferencesConfig = z.infer<typeof CheckSuitePreferencesConfig>;

@@ -1,0 +1,161 @@
+sections_table:
+  endpoints: repo rulesets CRUD
+  notes: >-
+    branch, tag, and push targets; short ref names auto-prefixed (`staging` ->
+    `refs/heads/staging`); deletion stays an explicit opt-in
+coverage:
+  - area: "[Rulesets](https://docs.github.com/en/rest/repos/rules)"
+    endpoints: [list, create, get, update, remove]
+    notes:
+      - Covers branch, tag, and push targets; all rule types, conditions, and bypass_actors.
+      - >-
+        GET/POST/PUT/DELETE /repos/{owner}/{repo}/rulesets: upsert-by-name, full-payload PUT,
+        passthrough except ref-name prefixing (staging -> refs/heads/staging, ~DEFAULT_BRANCH passes
+        through) and the actor fill GitHub applies (bypass_mode always, an OrganizationAdmin's
+        actor_id 1).
+      - >-
+        What the file alone shows wrong is refused at parse, before any request: the enforcement
+        level, a bypass actor's type, mode, and id rules, a bypass actor listed twice in one ruleset,
+        a "~" ref-name value other than ~ALL or ~DEFAULT_BRANCH, and the parameters of the rule types
+        the vendored OpenAPI spec knows (types, enums in GitHub's casing, integer bounds, required
+        fields).
+      - >-
+        A rule type the spec does not know passes through verbatim, as does a new field on a known
+        rule or a bypass actor, so what GitHub ships tomorrow works today.
+      - The list carries summaries, so each matched ruleset is read whole before the comparison.
+      - >-
+        A live value the entry omits is drift, and apply refuses the PUT (the [replace-write
+        rule](semantics.md)).
+      - >-
+        A declared key the GET reports and neither the POST nor the PUT takes (id, source_type,
+        source, current_user_can_bypass, node_id, _links, created_at, updated_at) draws a note in
+        check and in apply, whatever its value and with or without a live ruleset: a value that
+        differs from the live one drifts on every check, and its update re-runs on every apply.
+      - >-
+        Undeclared rulesets are kept by default (notes only); the wrapped `_undeclared: delete` form
+        deletes them.
+      - Org-sourced rulesets are outside the section (source_type other than Repository).
+      - >-
+        GitHub returns bypass_actors only to a token with write access to the ruleset, so under a
+        token without Administration write a declared bypass_actors is left out of the comparison and
+        noted as not visible instead of reported as drift.
+      - >-
+        Snapshot reads repository rulesets back as entries under the keep default (id, source, links,
+        timestamps, and the caller's bypass state fall away).
+      - >-
+        Snapshot leaves out an inherited organization ruleset with a note, and so a ruleset whose
+        bypass_actors the token cannot see (kept undeclared), since an entry without the key would
+        clear the bypass list on the next full-payload update.
+  - area: "[Merge queue](https://docs.github.com/en/rest/repos/rules)"
+    endpoints: []
+    notes:
+      - >-
+        Configured as the merge_queue rule type inside a branch ruleset, its parameters typed from the
+        spec (merge_method MERGE, SQUASH, or REBASE; grouping_strategy ALLGREEN or HEADGREEN; the
+        minute and entry bounds), so a mis-cased value is refused at parse instead of as a 422.
+      - No dedicated endpoint exists; rulesets ARE the API for merge queue.
+  - area: "[Tag protection (modern)](https://docs.github.com/en/rest/repos/rules)"
+    endpoints: []
+    notes:
+      - >-
+        target: tag rulesets cover everything the retired legacy tag-protection API did (the legacy
+        API itself is out of scope, removed by GitHub).
+schema:
+  SettingsFile.rulesets: >-
+    Repository rulesets, upserted by name; undeclared ones are kept by default (the wrapped form can
+    set `_undeclared: delete`).
+  RulesetConfig: One repository ruleset, matched to the live repo by name.
+  RulesetConfig.name: The ruleset name, the natural key.
+  RulesetConfig.target: >-
+    What the ruleset applies to. Omitted, it is "branch", the default GitHub documents, so a live branch
+    ruleset is not drift under an entry without the key.
+  RulesetConfig.enforcement: >-
+    "disabled", "active", or "evaluate", in that spelling ("enabled" and "Active" are refused at
+    parse). Omitted, it is "active" (GitHub requires a value on create; this is the one chosen), so a
+    live active ruleset is not drift under an entry without the key.
+  RulesetConfig.conditions.ref_name: Short ref names are auto-prefixed (staging -> refs/heads/staging).
+  RulesetConfig.conditions.ref_name.include: >-
+    Ref patterns the ruleset targets (fnmatch). The tokens ~DEFAULT_BRANCH and ~ALL are accepted as
+    written; any other value carrying "~", or one of "^", ":", "\\", space, "..", "@{", or a control
+    character, is refused at parse: git refuses these in a ref name and a ruleset pattern has no use for
+    them. "*", "?", and "[" are pattern syntax and pass.
+  RulesetConfig.conditions.ref_name.exclude: >-
+    Ref patterns excluded from the ruleset; the same character rules apply.
+  RulesetConfig.rules: >-
+    Rule list. A rule type the vendored spec knows has its parameters checked at parse; a type it
+    does not know passes through verbatim, so a rule type GitHub ships tomorrow works today.
+  RulesetConfig.bypass_actors: >-
+    Who may bypass the ruleset; each actor is one (actor_type, actor_id) pair, bypass_mode
+    defaulting to always; a repeated pair is refused at parse. An entry without the key leaves a
+    live bypass list as drift and apply refuses the PUT; `[]` clears it on purpose. GitHub returns
+    it only to a token with write access to the ruleset, so without Administration write check
+    mode notes it instead of judging drift.
+  BypassActorConfig: >-
+    One actor that may bypass the ruleset. Integration, RepositoryRole, Team, and User need their
+    numeric actor_id; DeployKey takes none (null); OrganizationAdmin ignores it.
+  BypassActorConfig.actor_type: >-
+    Integration, OrganizationAdmin, RepositoryRole, Team, DeployKey, or User, as GitHub spells them.
+  BypassActorConfig.actor_id: >-
+    The id GitHub assigns the app, role, team, or user. Required for Integration, RepositoryRole,
+    Team, and User; refused for DeployKey (write null or omit it); ignored for OrganizationAdmin,
+    so every OrganizationAdmin entry names the same actor.
+  BypassActorConfig.bypass_mode: >-
+    "always" (the default), "pull_request" (bypass only through a pull request; branch rulesets
+    only, and never for a DeployKey), or "exempt" (rules are not run for the actor).
+  RuleConfig: >-
+    One rule of the ruleset: a type the spec knows, with its parameters typed, or any other type,
+    passed through as written.
+  UnknownRule: >-
+    A rule type the vendored spec does not know, passed through verbatim so a type GitHub ships
+    tomorrow reaches it the day it ships; a typo comes back as GitHub's own 422 naming it.
+  UnknownRule.type: The rule type, as the rulesets API names it; none of the types the spec knows.
+  UnknownRule.parameters: The rule's parameters, as the API documents them for its type.
+  Rule<*>.type: The rule type, as the rulesets API names it.
+  Rule<*>.parameters: >-
+    The rule's parameters, typed as the spec types them; a field GitHub adds later passes through.
+  Rule<merge_queue>.parameters.check_response_timeout_minutes: >-
+    Minutes a required status check may take before it counts as failed (1 to 360).
+  Rule<merge_queue>.parameters.grouping_strategy: >-
+    ALLGREEN (every PR's merge commit must pass all required checks) or HEADGREEN (only the head of
+    the merge group must), in GitHub's upper-case spelling.
+  Rule<merge_queue>.parameters.max_entries_to_build: >-
+    Cap on queued pull requests building at the same time (0 to 100).
+  Rule<merge_queue>.parameters.max_entries_to_merge: Cap on pull requests merged as one group (0 to 100).
+  Rule<merge_queue>.parameters.merge_method: >-
+    MERGE, SQUASH, or REBASE, in GitHub's upper-case spelling (the lower-case pull_request
+    allowed_merge_methods spelling is refused here).
+  Rule<merge_queue>.parameters.min_entries_to_merge: Minimum pull requests merged as one group (0 to 100).
+  Rule<merge_queue>.parameters.min_entries_to_merge_wait_minutes: >-
+    Minutes the queue waits for the minimum group size before merging a smaller group (0 to 360).
+  Rule<pull_request>.parameters.allowed_merge_methods: >-
+    The merge methods allowed, lower-case merge, squash, rebase (the upper-case merge_queue spelling
+    is refused here); at least one.
+  Rule<pull_request>.parameters.required_approving_review_count: Approving reviews required (0 to 10).
+  Rule<pull_request>.parameters.required_reviewers: >-
+    Teams that must review changes to given file patterns (GitHub marks this beta).
+  Rule<commit_message_pattern>: Commit messages must match (or not match) a pattern.
+  Rule<commit_author_email_pattern>: Commit author emails must match (or not match) a pattern.
+  Rule<committer_email_pattern>: Committer emails must match (or not match) a pattern.
+  Rule<branch_name_pattern>: Branch names must match (or not match) a pattern.
+  Rule<tag_name_pattern>: Tag names must match (or not match) a pattern.
+  PatternRuleParameters: The pattern and operator the five *_pattern rule types share.
+  PatternRuleParameters.operator: >-
+    starts_with, ends_with, contains, or regex, in that spelling.
+  Rule<code_quality>.parameters.severity: >-
+    errors, warnings, notes, or all: the lowest severity a finding must have to block the merge.
+  Rule<code_coverage>.parameters.max_coverage_drop: >-
+    The most percentage points line coverage may fall below the default branch's (0 to 100).
+  Rule<code_coverage>.parameters.minimum_coverage: >-
+    The lowest line coverage percentage a pull request may have (0 to 100).
+  Rule<max_file_path_length>.parameters.max_file_path_length: >-
+    The most characters a file path may have (1 to 32767).
+  Rule<max_file_size>.parameters.max_file_size: >-
+    The largest file allowed, in megabytes (1 to 100); Git LFS objects are exempt.
+  ReviewDismissalActorConfig.type: User, Team, IntegrationInstallation, or RepositoryRole.
+  RequiredReviewerConfig.reviewer.type: Always "Team".
+  StatusCheckConfig.integration_id: The GitHub App the check must come from, when pinned.
+  CodeScanningToolConfig.alerts_threshold: >-
+    The alert severity that blocks the update: none, errors, errors_and_warnings, or all.
+  CodeScanningToolConfig.security_alerts_threshold: >-
+    The security severity that blocks the update: none, critical, high_or_higher,
+    medium_or_higher, or all.

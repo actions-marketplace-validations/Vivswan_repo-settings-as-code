@@ -1,0 +1,54 @@
+# Check mode reports drift when a declared ruleset exists live but differs: the
+# declared enforcement is "active", live is "disabled", so the section pins a
+# drift line and no write is attempted. The org-sourced ruleset is ignored.
+# The token holds Administration at write, so the live bypass_actors is
+# visible and its genuine difference is drift too (a read-grade token cannot
+# see it; rulesets-check-bypass-hidden pins that posture).
+name: rulesets-check-drift
+settings:
+  rulesets:
+    - name: main-protection
+      target: branch
+      enforcement: active
+      conditions:
+        ref_name:
+          include: ["~DEFAULT_BRANCH"]
+          exclude: []
+      bypass_actors:
+        - actor_id: 5
+          actor_type: RepositoryRole
+          bypass_mode: always
+inputs:
+  mode: check
+live_state:
+  rulesets:
+    - id: 42
+      name: main-protection
+      source_type: Repository
+      target: branch
+      enforcement: disabled
+      conditions:
+        ref_name:
+          include: ["refs/heads/main"]
+          exclude: []
+      bypass_actors: []
+    - id: 900
+      name: org-baseline
+      source_type: Organization
+      target: branch
+      enforcement: active
+token_permissions:
+  administration: write
+expect:
+  exit_code: 1
+  result: drift
+  outcomes:
+    rulesets: drift
+  summary_contains:
+    - "rulesets[main-protection].enforcement"
+    - "rulesets[main-protection].bypass_actors[RepositoryRole 5]: missing live"
+  stdout_lacks:
+    - "bypass_actors is not visible to this token"
+  never:
+    - "PUT /repos/{repo}/rulesets/42"
+    - "PUT /repos/{repo}/rulesets/900"

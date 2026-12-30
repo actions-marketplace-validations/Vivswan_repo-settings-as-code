@@ -1,165 +1,356 @@
-/**
- * Shape validation for one settings document. Each section's loose zod
- * shape lives on its module (sections/<key>/index.ts); this walks the declared
- * sections and reports every mismatch. Unrecognized keys are rejected HERE,
- * during upfront validation and before any section has written anything,
- * for two kinds of surface: closed sections (a `closedSurface` declaration
- * on the module) and strict nested shapes (a strictObject inside a
- * section's zod shape, e.g. actions.cache).
- */
+/** Shape validation against each section's loose zod shape; the parsed output, not the input, is what the engine applies. */
 
-import { nonPlainKind } from "../plain-data.js";
-import { SECTION_KEYS } from "../schema.js";
-import { sectionModule, sectionShape } from "../sections/registry.js";
+import { err, ok, type Result } from "neverthrow";
+import { z } from "zod";
+import { isPlainObject, nonPlainReason, type ProvedPlain } from "../plain-data.js";
+import type { ProblemOf } from "../problem.js";
+import { LIST_SECTIONS, type ListSection, SECTION_KEYS, type SettingsFile } from "../schema.js";
+import {
+  type DeclaredIssue,
+  type DeclaredSecretValue,
+  declaredEntries,
+} from "../sections/contract/declared.js";
+import { listLayering, sectionModule, sectionShape } from "../sections/registry.js";
+import { valueAt } from "../sections/shared/list/write.js";
+import { agree, countNoun } from "../text.js";
+import type { UndeclaredPolicyList } from "../types.js";
+import { type SettingsSource, validateSecretRef } from "./secret-refs.js";
 
-/**
- * The first non-plain object anywhere in a declared value, as "path (kind)"
- * prose - or null when the value is plain JSON data throughout. YAML's
- * explicit tags (!!timestamp, !!set, !!binary) parse to Date/Set/Uint8Array,
- * which zod's object schemas accept as empty mappings, so a tagged value
- * nested ANYWHERE (actions.cache, a pages mapping, a future section) would
- * otherwise validate and then silently configure nothing - or die later at
- * the request boundary with less context. One walk here covers every
- * section, present and future, instead of a per-shape guard that each new
- * mapping must remember (requirePlainMapping remains the shape-level belt
- * for the sections that wear it). `seen` breaks YAML anchor cycles: a
- * cyclic document is not endorsed, but the validator must not hang on one.
- */
-function findNonPlain(value: unknown, path: string, seen: WeakSet<object>): string | null {
+const LIST_KEYS: ReadonlySet<string> = new Set(LIST_SECTIONS);
+
+function isListSection(key: string): key is ListSection {
+  return LIST_KEYS.has(key);
+}
+
+/** zod's issue fields this module reads; `legal` is this action's own, set where a shape refuses null itself. */
+interface NullIssue {
+  code: string;
+  expected?: string;
+  values?: readonly unknown[];
+  errors?: readonly (readonly NullIssue[])[];
+  params?: { legal?: string };
+}
+
+/** A type, value, or union mismatch is zod's wording, replaced here; a custom issue is the shape's own, kept unless it names the legal values. */
+function rewritesForNull(issue: NullIssue): boolean {
+  return (
+    issue.params?.legal !== undefined ||
+    ["invalid_type", "invalid_value", "invalid_union"].includes(issue.code)
+  );
+}
+
+/** The values a key that refused null does take, in the words of the fix: "true or false", "a string", "a list ([] for none)". */
+function legalValues(issue: NullIssue): string {
+  if (issue.params?.legal !== undefined) {
+    return issue.params.legal;
+  }
+  switch (issue.code) {
+    case "invalid_type":
+      return legalOfType(issue.expected);
+    case "invalid_value":
+      return `one of ${(issue.values ?? []).map((value) => JSON.stringify(value)).join(", ")}`;
+    case "invalid_union": {
+      const kinds = new Set(
+        (issue.errors ?? []).flatMap((arm) => arm.map((inner) => legalValues(inner))),
+      );
+      return [...kinds].join(", or ");
+    }
+    default:
+      return "a value of the key's own type";
+  }
+}
+
+function legalOfType(expected: string | undefined): string {
+  switch (expected) {
+    case "boolean":
+      return "true or false";
+    case "string":
+      return "a string";
+    case "number":
+    case "int":
+      return "a number";
+    case "array":
+      return "a list ([] for none)";
+    case "object":
+      return "a mapping of its fields";
+    default:
+      return expected === undefined ? "a value of the key's own type" : `a ${expected}`;
+  }
+}
+
+/** The judgment one walk applies at every node, and what it does with a YAML alias cycle. */
+interface Judgment {
+  readonly offence: (value: unknown, at: "item" | "field") => string | null;
+  readonly cycles: "refuse" | "pass";
+}
+
+/** The objects one walk has entered: `ancestors` the current descent, `walked` every node, so a shared alias is walked once. */
+interface Visited {
+  readonly ancestors: Set<object>;
+  readonly walked: WeakSet<object>;
+}
+
+function offendingBelow(
+  value: unknown,
+  path: string,
+  at: "item" | "field",
+  judgment: Judgment,
+  visited: Visited,
+): string | null {
+  const own = judgment.offence(value, at);
+  if (own !== null) {
+    return `${path} ${own}`;
+  }
   if (value === null || typeof value !== "object") {
     return null;
   }
-  if (seen.has(value)) {
+  if (judgment.cycles === "refuse" && visited.ancestors.has(value)) {
+    return `${path} refers back to one of its own containers (a YAML alias cycle), which JSON cannot carry; spell the value out instead`;
+  }
+  if (visited.walked.has(value)) {
     return null;
   }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index++) {
-      const hit = findNonPlain(value[index], `${path}[${index}]`, seen);
-      if (hit !== null) {
-        return hit;
-      }
-    }
-    return null;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return `${path} is not plain YAML data (${nonPlainKind(value)}); replace it with a plain value`;
-  }
-  for (const [key, entry] of Object.entries(value)) {
-    const hit = findNonPlain(entry, `${path}.${key}`, seen);
+
+  visited.walked.add(value);
+  visited.ancestors.add(value);
+  // Array.from, not map: map skips a hole.
+  const children: [string, unknown, "item" | "field"][] = Array.isArray(value)
+    ? Array.from(value, (entry, index) => [`${path}[${index}]`, entry, "item"])
+    : Object.entries(value).map(([key, entry]) => [`${path}.${key}`, entry, "field"]);
+  for (const [childPath, child, childAt] of children) {
+    const hit = offendingBelow(child, childPath, childAt, judgment, visited);
     if (hit !== null) {
       return hit;
     }
   }
+  visited.ancestors.delete(value);
   return null;
 }
 
 /**
- * Validate the declared sections' shapes. Returns an error message naming
- * the source file, the exact entries, and what to fix - or null when the
- * document is well-formed. The parsed values are NOT used (zod would clone
- * them); the original document is applied verbatim.
+ * One walk over a section's value for what no shape can judge, so a new mapping or passthrough field needs no guard
+ * of its own; `offence` names the problem at a node. A YAML alias to an ancestor is a cycle JSON cannot carry:
+ * refused with its path under "refuse" (on zod's output, so a typed field keeps the shape's own message), passed over
+ * under "pass" (on the raw value, where the shape parse still runs). A shared alias between siblings is walked once.
+ */
+function findOffending(
+  value: unknown,
+  path: string,
+  offence: (value: unknown, at: "item" | "field") => string | null,
+  cycles: "refuse" | "pass",
+): string | null {
+  const visited: Visited = { ancestors: new Set(), walked: new WeakSet() };
+  return offendingBelow(value, path, "field", { offence, cycles }, visited);
+}
+
+/**
+ * What the payload proof (contract/plan.ts plainData) would throw on mid-run, refused at one node in the words of
+ * the fix: a YAML-tagged value (a Date, Set, or Uint8Array from !!timestamp, !!set, !!binary, which a zod object
+ * schema accepts as an empty mapping), and what only a library caller's document can hold.
+ */
+function nonPlainOffence(value: unknown, at: "item" | "field"): string | null {
+  const reason = nonPlainReason(value, at);
+  return reason === null
+    ? null
+    : `is not plain YAML data (${reason}); replace it with a plain value`;
+}
+
+/**
+ * A typed number field refuses .nan and .inf in its shape; a PASSTHROUGH field carries them into a request body.
+ * Judged on zod's output only, so the typed fields keep zod's own message.
+ */
+function nonFiniteOffence(value: unknown): string | null {
+  return typeof value === "number" && !Number.isFinite(value)
+    ? `is ${String(value)}, which JSON cannot carry (it would become null); declare a finite number or remove the key`
+    : null;
+}
+
+/** On zod's output: plainness again, since zod reads a non-enumerable field the raw walk skipped, plus finiteness. */
+function parsedOffence(value: unknown, at: "item" | "field"): string | null {
+  return nonPlainOffence(value, at) ?? nonFiniteOffence(value);
+}
+
+/** zod's issues as the file's problems, five at most, a null the shape refused reworded to the values that exist. */
+function shapeProblems(key: string, declared: unknown, issues: z.ZodError["issues"]): string[] {
+  const problems: string[] = [];
+  for (const issue of issues.slice(0, 5)) {
+    const path = z.core.toDotPath([key, ...issue.path]);
+    // A null the shape refused is the author saying "empty" where GitHub has no empty state: name the values that
+    // exist. A shape's own diagnostic (a custom issue) already names the fix, unless it supplies the legal values itself.
+    if (valueAt(declared, issue.path) === null && rewritesForNull(issue as NullIssue)) {
+      problems.push(`${path} has no empty state; write ${legalValues(issue as NullIssue)}`);
+      continue;
+    }
+    problems.push(`${path}: ${issue.message}`);
+  }
+
+  if (issues.length > 5) {
+    // A silently truncated list costs one fix-and-rerun cycle per hidden offender.
+    problems.push(
+      `${key}: ...and ${countNoun(issues.length - 5, "more issue", "more issues")} in this section`,
+    );
+  }
+  return problems;
+}
+
+/** One declared section judged: zod's output when every file-only check passed, else every problem they found. */
+function sectionProblems(
+  key: (typeof SECTION_KEYS)[number],
+  declared: unknown,
+  secretSource: SettingsSource,
+): Result<unknown, string[]> {
+  const shape = sectionShape(key);
+  // A null section is a value only where the section has an off state (Pages, interaction limits); elsewhere it
+  // declares nothing and the layered fold would write it as such, so it is refused before any shape parse.
+  if (declared === null && !shape.safeParse(null).success) {
+    return err([
+      `${key}: null has no meaning; remove the section or declare its ${LIST_KEYS.has(key) ? "entries" : "fields"}`,
+    ]);
+  }
+
+  // Before the shape parse: zod would accept the tagged value as an empty mapping and never report it.
+  const nonPlain = findOffending(declared, key, nonPlainOffence, "pass");
+  if (nonPlain !== null) {
+    return err([nonPlain]);
+  }
+
+  const parsed = shape.safeParse(declared);
+  if (!parsed.success) {
+    return err(shapeProblems(key, declared, parsed.error.issues));
+  }
+
+  const unplain = findOffending(parsed.data, key, parsedOffence, "refuse");
+  if (unplain !== null) {
+    return err([unplain]);
+  }
+
+  const problems: string[] = [];
+  if (isListSection(key)) {
+    problems.push(...closedSurfaceProblems(key, declaredEntries(parsed.data as ParsedList)));
+  }
+  problems.push(
+    ...fileOnlyProblems(key, parsed.data),
+    ...secretReferenceProblems(key, parsed.data, secretSource),
+  );
+  if (problems.length > 0) {
+    return err(problems);
+  }
+
+  return ok(parsed.data);
+}
+
+/**
+ * The result is zod's output (fresh plain objects at every node the shape describes), never the caller's document,
+ * branded ProvedPlain: this is the one place the plainness proof is minted, and the one place a document is walked
+ * for it. Every file-only check runs here: the plainness walks, the shape, the closed surface, the section's own
+ * validate hook, and the secret-reference check under the document's provenance, so a settings-file mistake fails
+ * the run before the preflight barrier and the first write, in every mode and in a section the `sections` input
+ * excludes.
  */
 export function validateSectionShapes(
   settings: Record<string, unknown>,
   sourceLabel: string,
-): string | null {
+  secretSource: SettingsSource = "operator",
+): Result<ProvedPlain<SettingsFile>, ProblemOf<"settings-malformed-sections">> {
   const problems: string[] = [];
+  const parsedSections: Record<string, unknown> = {};
   for (const key of SECTION_KEYS) {
     const declared = settings[key];
     if (declared === undefined) {
       continue;
     }
-    // Plain-data gate first: zod object schemas accept a Date or Set as an
-    // empty mapping, so the tagged-value rejection must not depend on any
-    // shape.
-    const nonPlain = findNonPlain(declared, key, new WeakSet());
-    if (nonPlain !== null) {
-      problems.push(nonPlain);
+
+    const judged = sectionProblems(key, declared, secretSource);
+    if (judged.isErr()) {
+      problems.push(...judged.error);
       continue;
     }
-    const parsed = sectionShape(key).safeParse(declared);
-    if (!parsed.success) {
-      const issues = parsed.error.issues;
-      for (const issue of issues.slice(0, 5)) {
-        const path = issue.path
-          .map((p) => (typeof p === "number" ? `[${p}]` : `.${String(p)}`))
-          .join("");
-        problems.push(`${key}${path}: ${issue.message}`);
-      }
-      if (issues.length > 5) {
-        // The cap keeps the message readable, but a silently truncated list
-        // would cost one fix-and-rerun cycle per hidden offender - say how
-        // many more there are.
-        problems.push(`${key}: ...and ${issues.length - 5} more issue(s) in this section`);
-      }
-      continue;
-    }
-    problems.push(...closedSurfaceProblems(key, declared));
+    parsedSections[key] = judged.value;
   }
+
   if (problems.length === 0) {
-    return null;
+    // The brand's one cast: every section above passed both plainness walks.
+    return ok(parsedSections as ProvedPlain<SettingsFile>);
   }
-  return `${sourceLabel} has malformed section entries: ${problems.join("; ")}. Fix these values in the settings file (only the named keys are validated; extra fields pass through, except in closed sections and strict nested objects like actions.cache, which reject unrecognized keys)`;
+  return err({ code: "settings-malformed-sections", source: sourceLabel, issues: problems });
+}
+
+/** The section's validate hook over zod's output, its issues rendered under the section key like a zod issue. */
+function fileOnlyProblems(key: (typeof SECTION_KEYS)[number], parsed: unknown): string[] {
+  // The registry's generic view types the declared value per section, so the parsed output is re-widened here.
+  const module = sectionModule(key) as {
+    validate?(declared: unknown): readonly DeclaredIssue[];
+  };
+  return (module.validate?.(parsed) ?? []).map((issue) => `${key}${issue.path}: ${issue.message}`);
 }
 
 /**
- * Unrecognized entry keys in a closed section, capped at 5 like the shape
- * issues above. Runs only after the shape parse succeeded; entries that are
- * not objects are skipped (for the current closed shapes the parse already
- * excludes them, so the guard is only defensive). A knobbed section's
- * wrapped `{undeclared, entries}` form is unwrapped first, so a closed
- * section that also takes the policy knob (collaborators) keeps its entry
- * checks in both forms - the wrapper's own keys are validated by the
- * strictObject in the section shape, never here.
+ * Every designated secret field (SectionModule.secretValues) as a whole-value `$NAME` reference the document's
+ * provenance may carry; the label names the owning entry, so the issue sits under the section key alone. No
+ * environment is read: check mode and the fold's per-layer validation run it too.
  */
-function closedSurfaceProblems(key: (typeof SECTION_KEYS)[number], declared: unknown): string[] {
-  // The registry's generic view erases the per-section entry typing (the same
-  // erasure sectionShape accepts), so the declaration is re-widened here.
+function secretReferenceProblems(
+  key: (typeof SECTION_KEYS)[number],
+  parsed: unknown,
+  source: SettingsSource,
+): string[] {
+  // The registry's generic view types the declared value per section, so the parsed output is re-widened here.
+  const module = sectionModule(key) as {
+    secretValues?(declared: unknown): readonly DeclaredSecretValue[];
+  };
+  const problems: string[] = [];
+  for (const { label, value } of module.secretValues?.(parsed) ?? []) {
+    const checked = validateSecretRef(value, source, label);
+    if (checked.isErr()) {
+      problems.push(`${key}: ${checked.error}`);
+    }
+  }
+  return problems;
+}
+
+/** A list section's zod output: the shape admits the bare list and the `{entries}` wrapper, so the parse left one of them. */
+type ParsedList = readonly unknown[] | UndeclaredPolicyList<unknown>;
+
+/**
+ * Only the entries are checked here; the wrapper's own keys are the section shape's strictObject to judge. An entry
+ * is named by its path as every other issue spells one (`collaborators[2]`, `.entries[2]` under a wrapper), a bracket
+ * always holding an index; its identity rides in the text (`(username "octocat")`), so an all-digit identity is never
+ * read as an index.
+ */
+function closedSurfaceProblems(
+  key: ListSection,
+  { entries, path }: ReturnType<typeof declaredEntries<unknown>>,
+): string[] {
+  // The registry's generic view erases the per-section entry typing, so the declaration is re-widened here.
   const closed = sectionModule(key).closedSurface as
-    | {
-        known: Readonly<Record<string, true>>;
-        describe: (entry: Record<string, unknown>) => string;
-        consequence: string;
-      }
+    | { known: Readonly<Record<string, true>>; consequence: string }
     | undefined;
   if (closed === undefined) {
     return [];
   }
-  const entries = Array.isArray(declared)
-    ? declared
-    : typeof declared === "object" &&
-        declared !== null &&
-        Array.isArray((declared as Record<string, unknown>).entries)
-      ? ((declared as Record<string, unknown>).entries as unknown[])
-      : null;
-  if (entries === null) {
-    return [];
-  }
-  // The declaration's key order is the order the error prose lists.
+  const { keyField } = listLayering(key);
   const knownKeys = Object.keys(closed.known);
   const known = new Set<string>(knownKeys);
   const problems: string[] = [];
-  for (const entry of entries) {
-    if (typeof entry !== "object" || entry === null) {
-      continue;
+  entries.forEach((entry, index) => {
+    if (!isPlainObject(entry)) {
+      return;
     }
-    const record = entry as Record<string, unknown>;
-    const unknown = Object.keys(record).filter((k) => !known.has(k));
-    if (unknown.length > 0) {
-      const list = unknown.map((k) => `"${k}"`).join(", ");
-      problems.push(
-        `${key}[${closed.describe(record)}]: declares ${list}, which this section does not recognize (known keys: ${knownKeys.join(", ")}) - ${closed.consequence}. Fix the key name, or remove it`,
-      );
+    const unknown = Object.keys(entry).filter((k) => !known.has(k));
+    if (unknown.length === 0) {
+      return;
     }
-  }
+    const list = unknown.map((k) => `"${k}"`).join(", ");
+    // The shape parse passed, so the entry carries its key field in the form the schema admits.
+    const named = `(${keyField} ${JSON.stringify(entry[keyField])})`;
+    problems.push(
+      `${key}${path}[${index}] ${named}: declares ${list}, which this section does not recognize (known keys: ${knownKeys.join(", ")}) - ${closed.consequence}. Fix the key name, or remove it`,
+    );
+  });
   if (problems.length > 5) {
-    // Same cap-with-a-count posture as the shape issues above: readable, but
-    // never silently incomplete.
     return [
       ...problems.slice(0, 5),
-      `${key}: ...and ${problems.length - 5} more entr${problems.length - 5 === 1 ? "y" : "ies"} with unrecognized keys in this section`,
+      `${key}: ...and ${problems.length - 5} more ${agree(problems.length - 5, "entry", "entries")} with unrecognized keys in this section`,
     ];
   }
   return problems;

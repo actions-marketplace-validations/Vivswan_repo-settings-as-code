@@ -1,64 +1,103 @@
 /**
- * Validate the mock's traffic against GitHub's published OpenAPI contract. The
- * trimmed spec (github-openapi.trimmed.json, produced by
- * .github/scripts/trim-openapi.ts) is a fetched, gitignored artifact loaded
- * from disk - never the network - so validation is always on in run.ts and
- * fuzz.ts without a hermeticity or speed cost. Every logged request's
- * path/method/body and every mock response body is checked; a request to a
- * path/method the spec does not document is a failure, as is a body that
- * violates the schema. A missing spec fails loudly with the fetch command (see
- * load()), never a silent skip.
- *
- * Why validate the MOCK against the real spec: the mock is our stand-in for
- * GitHub, so any drift between what it serves and what GitHub documents is a
- * bug in the mock (or a stale spec). Catching it here means the e2e suite tests
- * the action against a faithful GitHub, not a convenient fiction.
+ * Validates the mock's traffic against GitHub's published OpenAPI contract: the mock stands in for
+ * GitHub, so drift between what it serves and what GitHub documents is a mock bug (or a stale descriptor).
+ * The descriptor is @octokit/openapi's dereferenced api.github.com document, cut in memory to USED_PATHS
+ * by loadSpec(); a Dependabot bump that stops documenting a used path, or starts documenting an upstream
+ * gap, fails the load by name.
  */
 
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Ajv, type ValidateFunction } from "ajv";
-import addFormats from "ajv-formats";
+import { UNDOCUMENTED_ROUTES } from "../../../src/generated/upstream-gaps.js";
 import {
   endpointMethod,
   endpointPath,
   matchesTemplate,
+  type Route,
 } from "../../../src/sections/contract/endpoints.js";
 import { GRAPHQL_ERROR_TYPES } from "../../../src/sections/contract/graphql.js";
 import { allGraphqlOps } from "../../../src/sections/registry.js";
-import { UNDOCUMENTED_ROUTES } from "../../../src/upstream-gaps/index.js";
 import { VIOLATION_PREFIX } from "../constants.js";
 import type { LoggedRequest } from "../mock/contract.js";
+import { UNDOCUMENTED_PATHS, USED_PATHS } from "./paths.js";
 
-/** A plain JSON object. */
 type Json = Record<string, unknown>;
 
-const SPEC_PATH = join(import.meta.dir, "github-openapi.trimmed.json");
+/** The dereferenced (no $ref) api.github.com descriptor, resolved by file so the package's index, which loads every GHES and GHEC variant too, never runs; dereferenced, a kept path carries its inlined schemas and no components graph has to come along. */
+const DESCRIPTOR_PATH = fileURLToPath(
+  import.meta.resolve("@octokit/openapi/generated/api.github.com.deref.json"),
+);
+
+/** GitHub routes these trailing params greedily ({path} on contents takes ".github/settings.yml", {ref} on git ref takes "heads/release/1.x"), so one segment per param would miss real paths. */
+const GREEDY_TRAILING_PARAMS: ReadonlySet<string> = new Set(["{path}", "{ref}"]);
+
+/** OpenAPI 3.0 keys that are annotation only, or that draft-07 ajv has no reading for. */
+const DROPPED_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "nullable",
+  "example",
+  "examples",
+  "xml",
+  "discriminator",
+]);
+
+/** validateExchange's responseBody default: an explicit `null` OVERRIDES the request's field (the empty 204), so the default is a sentinel, not `??`. */
+const NOT_PROVIDED = Symbol("responseBody-not-provided");
+
+export interface OpenApiViolation {
+  /** "METHOD /pathname" the violation is attributed to. */
+  request: string;
+
+  /** "unknown-route" covers an unmatched path and an undocumented method on a matched one. */
+  kind: "unknown-route" | "request-body" | "response-body";
+
+  /** One ajv error, path then message, or the harness's own sentence. */
+  detail: string;
+}
+
+/** The subset of an OpenAPI operation the validator and the docs generator read. */
+interface Operation {
+  requestBody?: {
+    required?: boolean;
+    content?: Record<string, { schema?: unknown }>;
+  };
+  responses?: Record<string, { content?: Record<string, { schema?: unknown }> }>;
+  externalDocs?: { url: string };
+  [key: string]: unknown;
+}
+
+type PathItem = Record<string, Operation>;
+
+export interface OpenApiSpec {
+  paths: Record<string, PathItem>;
+}
 
 /**
- * Split a path into non-empty segments (query already absent from a pathname).
- * Shared by the greedy contents matcher below.
+ * What GitHub keeps of a request body: the properties the operation's schema documents, across every
+ * oneOf/anyOf/allOf branch, and whether the schema closes over them (additionalProperties: false, where
+ * GitHub answers an unknown key with a 422 instead of dropping it).
  */
+export interface DocumentedRequestBody {
+  readonly fields: ReadonlySet<string>;
+  readonly closed: boolean;
+}
+
+/** A documented operation and the template that matched it. */
+interface ResolvedOperation {
+  template: string;
+  operation: Operation;
+}
+
 function segments(path: string): string[] {
   return path.split("/").filter((s) => s.length > 0);
 }
 
-/**
- * True when a concrete pathname matches a spec template. Most GitHub params are
- * one segment, which the shared matchesTemplate handles. The sole exception is
- * the contents endpoint, whose trailing `{path}` absorbs a file path that may
- * itself contain slashes (".github/settings.yml"): for a template ending in
- * `{path}`, match the fixed prefix and let `{path}` take one-or-more remaining
- * segments. This mirrors GitHub's own routing, where `{path}` is greedy.
- */
 export function pathMatches(template: string, pathname: string): boolean {
   const templateSegs = segments(template);
   const lastTemplate = templateSegs[templateSegs.length - 1];
-  if (lastTemplate === "{path}") {
+  if (lastTemplate !== undefined && GREEDY_TRAILING_PARAMS.has(lastTemplate)) {
     const prefix = templateSegs.slice(0, -1);
     const pathSegs = segments(pathname);
-    // The prefix must match segment-for-segment, then at least one more
-    // segment remains for {path} to absorb.
     if (pathSegs.length <= prefix.length) {
       return false;
     }
@@ -67,37 +106,77 @@ export function pathMatches(template: string, pathname: string): boolean {
   return matchesTemplate(template, pathname);
 }
 
-/** One contract violation the validator found, ready to fold into a run's failures. */
-export interface OpenApiViolation {
-  /** "METHOD /pathname" the violation is attributed to. */
-  request: string;
-  /** Whether the request body or a response body broke the schema. */
-  kind: "unknown-route" | "request-body" | "response-body";
-  detail: string;
+/** Whether a rewritten branch already admits null: through its type array, or through an anyOf branch that does (the nullable object reference's wrapper). */
+function acceptsNull(branch: unknown): boolean {
+  const { type, anyOf } = (branch as Json | null) ?? {};
+  if (Array.isArray(type) ? type.includes("null") : type === "null") {
+    return true;
+  }
+  return Array.isArray(anyOf) && anyOf.some(acceptsNull);
+}
+
+/** The keyword rewrite of one schema object: the annotation keys drop; for a response schema (keepRequired false) `required` drops too and a bare oneOf widens to anyOf. */
+function rewriteSchemaKeys(input: Json, keepRequired: boolean): Json {
+  const out: Json = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (DROPPED_SCHEMA_KEYS.has(key)) {
+      continue;
+    }
+    if (key === "required" && !keepRequired) {
+      continue;
+    }
+    // A sibling anyOf would be clobbered, so such a node keeps its oneOf.
+    if (key === "oneOf" && !keepRequired && !("anyOf" in input)) {
+      out.anyOf = toJsonSchema(value, keepRequired);
+      continue;
+    }
+    out[key] = toJsonSchema(value, keepRequired);
+  }
+  return out;
 }
 
 /**
- * OpenAPI 3.0 uses `nullable: true` and carries annotation keywords (example,
- * xml, discriminator) that JSON Schema draft-07 ajv does not understand. Rewrite
- * a deep-cloned schema so ajv accepts it: fold nullable into the `type` array,
- * and drop the annotation-only keywords. Pure over a fresh clone; the spec in
- * memory is never mutated.
+ * "null" joins the type array. GitHub spells nullable enums as nullable: true beside an enum WITHOUT null;
+ * a widened type alone cannot get null past the enum keyword, so null joins the enum too.
+ */
+function widenNullableType(out: Json): void {
+  const types = Array.isArray(out.type) ? out.type : [out.type];
+  if (!types.includes("null")) {
+    out.type = [...types, "null"];
+  }
+  if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+    out.enum = [...out.enum, null];
+  }
+}
+
+/**
+ * nullable beside a bare oneOf/anyOf (the custom property `value` schema): a null branch keeps oneOf's
+ * exactly-one semantics only while no branch takes null itself, as the string branch does since 24.0.0.
+ * nullable beside a bare allOf is GitHub's nullable object reference (label.archived_by); every allOf
+ * branch must match, so null cannot join it as a branch, and the allOf moves under an anyOf beside one.
+ */
+function widenNullableCombinators(out: Json): void {
+  for (const combinator of ["oneOf", "anyOf"] as const) {
+    const branches = out[combinator];
+    if (Array.isArray(branches) && !branches.some(acceptsNull)) {
+      out[combinator] = [...branches, { type: "null" }];
+    }
+  }
+  if (Array.isArray(out.allOf) && !("oneOf" in out) && !("anyOf" in out)) {
+    out.anyOf = [{ allOf: out.allOf }, { type: "null" }];
+    delete out.allOf;
+  }
+}
+
+/**
+ * Rewrites an OpenAPI 3.0 schema into what draft-07 ajv accepts; the spec in memory is never mutated.
+ * Response bodies drop `required` because GitHub marks nearly every field of a resource required and
+ * the mock serves only the subset the action reads; request bodies keep it (small, author-controlled).
  *
- * `keepRequired` controls whether `required` survives. Request bodies keep it
- * (they are small and author-controlled - a missing required field there is a
- * real mock bug worth catching). Response bodies drop it: GitHub marks nearly
- * every field of a resource required (every url-template field on a user/repo
- * object), but a mock legitimately serves only the subset the action reads, so
- * enforcing presence would drown the useful signal - type mismatches, bad
- * enums, wrong shapes - in hundreds of "missing url field" lines. Either way the
- * validator still checks that what the mock DOES send is well-typed.
- *
- * When relaxing (keepRequired false), a `oneOf` is rewritten to `anyOf`.
- * Stripping `required` widens each branch, so a value that the spec meant to
- * match EXACTLY one branch can now match several - which fails ajv's oneOf
- * (exactly-one semantics). anyOf (at-least-one) is the correct relaxed reading:
- * the mock's body matching some documented variant is what we want to assert,
- * not that it matches a unique one.
+ *   nullable: true            -> "null" joins the type array (and a sibling enum)
+ *   nullable beside allOf     -> anyOf [the allOf, null]: a nullable object reference
+ *   example/xml/discriminator -> dropped, annotation only
+ *   oneOf, required dropped   -> anyOf: the widened branches overlap, so exactly-one would fail
  */
 export function toJsonSchema(node: unknown, keepRequired = false): unknown {
   if (Array.isArray(node)) {
@@ -107,139 +186,234 @@ export function toJsonSchema(node: unknown, keepRequired = false): unknown {
     return node;
   }
   const input = node as Json;
-  const out: Json = {};
-  for (const [key, value] of Object.entries(input)) {
-    // Annotation/OpenAPI-only keywords ajv would either choke on (xml,
-    // discriminator) or that only add noise (example, examples); `nullable`
-    // is folded in below; `required` is dropped unless keepRequired.
-    if (
-      key === "nullable" ||
-      key === "example" ||
-      key === "examples" ||
-      key === "xml" ||
-      key === "discriminator"
-    ) {
-      continue;
-    }
-    if (key === "required" && !keepRequired) {
-      continue;
-    }
-    // Relaxed variant: oneOf's exactly-one semantics break once required is
-    // stripped (widened branches overlap), so read it as anyOf. If the node
-    // already carries an anyOf sibling (rare), leave oneOf intact rather than
-    // clobber - correctness over the micro-optimization.
-    if (key === "oneOf" && !keepRequired && !("anyOf" in input)) {
-      out.anyOf = toJsonSchema(value, keepRequired);
-      continue;
-    }
-    out[key] = toJsonSchema(value, keepRequired);
-  }
+  const out = rewriteSchemaKeys(input, keepRequired);
   if (input.nullable === true && out.type !== undefined) {
-    // type: "string" -> ["string", "null"]; an existing array gains "null".
-    const types = Array.isArray(out.type) ? out.type : [out.type];
-    if (!types.includes("null")) {
-      out.type = [...types, "null"];
-    }
-    // A sibling enum must gain null too: OpenAPI 3.0 nullable permits null
-    // even when the enum omits it (GitHub's descriptor spells nullable
-    // enums exactly that way), and a widened type alone cannot get a null
-    // value past the enum keyword.
-    if (Array.isArray(out.enum) && !out.enum.includes(null)) {
-      out.enum = [...out.enum, null];
-    }
+    widenNullableType(out);
   } else if (input.nullable === true) {
-    // nullable beside a bare oneOf/anyOf (no sibling type; the custom
-    // property `value` schema is the known case): add a null branch. A null
-    // value matches exactly that branch, so oneOf's exactly-one semantics
-    // survive; every non-null value matches its original branch unchanged.
-    for (const combinator of ["oneOf", "anyOf"] as const) {
-      const branches = out[combinator];
-      if (Array.isArray(branches)) {
-        out[combinator] = [...branches, { type: "null" }];
-      }
-    }
+    widenNullableCombinators(out);
   }
   return out;
 }
 
-/** The subset of an OpenAPI operation the validator reads. */
-interface Operation {
-  requestBody?: {
-    required?: boolean;
-    content?: Record<string, { schema?: unknown }>;
-  };
-  responses?: Record<string, { content?: Record<string, { schema?: unknown }> }>;
+/**
+ * `doc` cut to exactly `usedPaths`, the slice the validator and the docs generator read. USED_PATHS spells
+ * templates as OpenAPI keys them ("/repos/{owner}/{repo}/labels"), so the match is exact string equality.
+ * Three descriptor states fail here, at load, by name, instead of as a wrong verdict downstream:
+ *   a used path the descriptor lacks       -> the action calls a path GitHub does not document at this version
+ *   an undocumented path it now documents  -> the owning gap in src/upstream-gaps/ is due for retirement
+ *   a $ref left in the kept slice          -> a partial deref ajv would compile wrong or skip silently
+ */
+export function trimDescriptor(
+  doc: { paths: Record<string, unknown> },
+  usedPaths: readonly string[],
+  undocumentedPaths: readonly string[],
+): OpenApiSpec {
+  const missing = usedPaths.filter((path) => doc.paths[path] === undefined);
+  if (missing.length > 0) {
+    throw new Error(
+      `these USED_PATHS are not in the @octokit/openapi descriptor:\n  ${missing.join("\n  ")}\n` +
+        "Either the path is wrong in test/e2e/openapi/paths.ts, or GitHub stopped documenting it",
+    );
+  }
+  // An UNDOCUMENTED_PATHS entry exists precisely BECAUSE the descriptor lacks it, so the moment a bump documents
+  // one, the carve-out must go (and validation switch on).
+  const nowDocumented = undocumentedPaths.filter((path) => doc.paths[path] !== undefined);
+  if (nowDocumented.length > 0) {
+    throw new Error(
+      `the @octokit/openapi descriptor now documents: ${nowDocumented.join(", ")}. Retire the owning gap in ` +
+        "src/upstream-gaps/ (delete the spec-only file, or flip documentedInSpec to true on an octokit-kind one) " +
+        "and regenerate the index (bun .github/scripts/gen-gaps-index.ts), so the validator covers them",
+    );
+  }
+  const paths: Record<string, PathItem> = {};
+  for (const path of usedPaths) {
+    paths[path] = doc.paths[path] as PathItem;
+  }
+  const serialized = JSON.stringify(paths);
+  if (serialized.includes('"$ref"')) {
+    const sample = [...serialized.matchAll(/"\$ref":\s*"([^"]+)"/g)].slice(0, 5).map((m) => m[1]);
+    throw new Error(
+      `the descriptor slice still contains $ref pointers (e.g. ${sample.join(", ")}); ` +
+        "@octokit/openapi's .deref.json is no longer fully dereferenced",
+    );
+  }
+  return { paths };
 }
 
-type PathItem = Record<string, Operation>;
+/** Parsed and cut once per process: the runner, the mock's body pipeline, the docs generator, and the tests all read it. */
+let sharedSpec: OpenApiSpec | undefined;
+export function loadSpec(): OpenApiSpec {
+  if (!sharedSpec) {
+    const doc = JSON.parse(readFileSync(DESCRIPTOR_PATH, "utf8")) as {
+      paths: Record<string, unknown>;
+    };
+    sharedSpec = trimDescriptor(doc, USED_PATHS, UNDOCUMENTED_PATHS);
+  }
+  return sharedSpec;
+}
 
-interface OpenApiSpec {
-  paths: Record<string, PathItem>;
+/** Collects a schema's property names into `fields`; true when the schema itself is closed. */
+function collectDocumentedFields(schema: unknown, fields: Set<string>): boolean {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) {
+    return false;
+  }
+  const node = schema as Json;
+  const properties = node.properties;
+  if (properties !== null && typeof properties === "object") {
+    for (const name of Object.keys(properties)) {
+      fields.add(name);
+    }
+  }
+  for (const combinator of ["oneOf", "anyOf", "allOf"]) {
+    const branches = node[combinator];
+    if (Array.isArray(branches)) {
+      for (const branch of branches) {
+        collectDocumentedFields(branch, fields);
+      }
+    }
+  }
+  return node.additionalProperties === false;
+}
+
+function isNoContent(response: { content?: Record<string, unknown> }): boolean {
+  return response.content === undefined || Object.keys(response.content).length === 0;
+}
+
+/** True when a 400 body is the mock's own violation shape, not a GitHub error. */
+function isMockViolationBody(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    typeof (body as Json).message === "string" &&
+    ((body as Json).message as string).startsWith(VIOLATION_PREFIX)
+  );
 }
 
 /**
- * The compiled validator: the spec's template paths plus a schema-compiling
- * cache. Built once from the trimmed spec and reused across every scenario in
- * a run, so ajv compiles each schema at most once.
+ * The harness's own shapes the spec never documents: a permission denial, the mock's contract-violation
+ * reply, an off-spec body a handler tagged, and the status 0 a connection drop logs (kept beside offSpec so
+ * a bare sentinel never reads as real).
  */
+function isHarnessShape(request: LoggedRequest): boolean {
+  if (request.offSpec || request.deniedBy !== undefined || request.status < 100) {
+    return true;
+  }
+  return request.status === 400 && isMockViolationBody(request.responseBody);
+}
+
+/** A real endpoint the descriptor omits (src/upstream-gaps). Method-exact on purpose: an unlisted method on the same path is still an unknown route. */
+function isUndocumentedRoute(request: LoggedRequest): boolean {
+  return UNDOCUMENTED_ROUTES.some(
+    (route) =>
+      endpointMethod(route) === request.method &&
+      pathMatches(endpointPath(route), request.pathname),
+  );
+}
+
+/** The errors[] entries each carry a known type and a string message; a non-array or empty `errors` is one finding. */
+function graphqlErrorsViolations(errors: unknown, label: string): OpenApiViolation[] {
+  if (!Array.isArray(errors) || errors.length === 0) {
+    return [
+      {
+        request: label,
+        kind: "response-body",
+        detail: "the response `errors`, when present, must be a non-empty array",
+      },
+    ];
+  }
+  const violations: OpenApiViolation[] = [];
+  for (const entry of errors) {
+    const type = (entry as { type?: unknown } | null)?.type;
+    const message = (entry as { message?: unknown } | null)?.message;
+    if (typeof type !== "string" || !(GRAPHQL_ERROR_TYPES as readonly string[]).includes(type)) {
+      violations.push({
+        request: label,
+        kind: "response-body",
+        detail: `errors[].type "${String(type)}" is not a known GraphQL error type [${GRAPHQL_ERROR_TYPES.join(", ")}]`,
+      });
+    }
+    if (typeof message !== "string") {
+      violations.push({
+        request: label,
+        kind: "response-body",
+        detail: "every errors[] entry must carry a string message",
+      });
+    }
+  }
+  return violations;
+}
+
+/** The GraphQL response contract: HTTP 200 with an object body whose `data` is an object or null and whose `errors`, when present, is a non-empty array of typed entries. */
+function graphqlResponseViolations(request: LoggedRequest, label: string): OpenApiViolation[] {
+  const violations: OpenApiViolation[] = [];
+  if (request.status !== 200) {
+    violations.push({
+      request: label,
+      kind: "response-body",
+      detail: `GraphQL responses are HTTP 200 (errors ride the body), but the mock answered ${request.status}`,
+    });
+  }
+  const response = request.responseBody as { data?: unknown; errors?: unknown } | null | undefined;
+  if (typeof response !== "object" || response === null) {
+    violations.push({
+      request: label,
+      kind: "response-body",
+      detail: "the response body must be an object",
+    });
+    return violations;
+  }
+  const data = response.data;
+  if (data !== null && (typeof data !== "object" || Array.isArray(data))) {
+    violations.push({
+      request: label,
+      kind: "response-body",
+      detail: "the response `data` must be an object or null",
+    });
+  }
+  if (response.errors !== undefined) {
+    violations.push(...graphqlErrorsViolations(response.errors, label));
+  }
+  return violations;
+}
+
+/** Built once per process and reused across scenarios, so schemas compile once per variant, not per run. */
 export class OpenApiValidator {
+  /** Compiles the descriptor's schemas; structure is checked, string formats are not. */
   private readonly ajv: Ajv;
+
+  /** The descriptor slice's path templates, tried in key order. */
   private readonly templates: string[];
+
   /** The declared GraphQL operation names the /graphql branch accepts. */
   private readonly graphqlOpNames: ReadonlySet<string>;
+
   /** Compiled response-body validators (required relaxed), keyed by schema. */
   private readonly cache = new Map<unknown, ValidateFunction>();
+
   /** Compiled request-body validators (required kept), keyed by schema. */
   private readonly requiredCache = new Map<unknown, ValidateFunction>();
 
+  /** The documented request body per declared route; null records an operation documenting none. */
+  private readonly bodyCache = new Map<string, DocumentedRequestBody | null>();
+
   constructor(
     private readonly spec: OpenApiSpec,
-    // Injectable so the /graphql branch's known-name check is testable while
-    // no section declares operations yet; production takes the registry.
+    // Injectable so tests can check the known-name rule with fixture names.
     graphqlOpNames?: ReadonlySet<string>,
   ) {
-    // strict:false because a trimmed OpenAPI doc still carries vocabulary ajv
-    // treats as unknown; validateFormats:false because GitHub's `format`
-    // values (e.g. "uri", "date-time") are advisory here and we validate
-    // structure, not string formats. addFormats still registers them so a
-    // schema naming one does not error.
+    // strict: false because the descriptor carries vocabulary ajv treats as unknown;
+    // validateFormats: false because structure is checked, not string formats.
     this.ajv = new Ajv({ strict: false, validateFormats: false, allErrors: true });
-    addFormats(this.ajv);
     this.templates = Object.keys(spec.paths);
     this.graphqlOpNames =
       graphqlOpNames ?? new Set(Object.values(allGraphqlOps()).map((op) => op.name));
   }
 
-  /**
-   * Load the trimmed spec from disk and build a validator. The spec is a
-   * FETCHED, gitignored artifact (not committed - it is a ~2MB generated blob),
-   * so a fresh clone will not have it yet. When it is missing, throw a loud,
-   * actionable error naming the exact command instead of silently skipping
-   * validation - always-on means always-on. Local devs run the fetch once; CI
-   * restores it from actions/cache or re-fetches on a miss.
-   */
+  /** Over the shared descriptor slice; a descriptor the action outgrew fails in loadSpec() by name, never skips. */
   static load(): OpenApiValidator {
-    return OpenApiValidator.loadFrom(SPEC_PATH);
+    return new OpenApiValidator(loadSpec());
   }
 
-  /** load() against an explicit path; the missing-file branch is testable this way. */
-  static loadFrom(specPath: string): OpenApiValidator {
-    let raw: string;
-    try {
-      raw = readFileSync(specPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new Error(
-          `the trimmed OpenAPI spec is missing at ${specPath}. It is a fetched, gitignored artifact - generate it with:\n  bun .github/scripts/trim-openapi.ts\nthen re-run. (CI restores it from cache or fetches on a miss.)`,
-        );
-      }
-      throw error;
-    }
-    const spec = JSON.parse(raw) as OpenApiSpec;
-    return new OpenApiValidator(spec);
-  }
-
-  /** The spec template that matches a concrete pathname, or null if none. */
   private matchTemplate(pathname: string): string | null {
     for (const template of this.templates) {
       if (pathMatches(template, pathname)) {
@@ -249,17 +423,27 @@ export class OpenApiValidator {
     return null;
   }
 
-  /** The path templates the loaded spec documents (for the coverage assertion). */
-  paths(): readonly string[] {
-    return this.templates;
+  /**
+   * The documented request body of a declared route ("PATCH /repos/{owner}/{repo}/labels/{name}"), or
+   * undefined when the operation documents no body, or one without properties.
+   */
+  requestBody(route: Route): DocumentedRequestBody | undefined {
+    const cached = this.bodyCache.get(route);
+    if (cached !== undefined) {
+      return cached ?? undefined;
+    }
+    const operation = this.spec.paths[endpointPath(route)]?.[endpointMethod(route).toLowerCase()];
+    const fields = new Set<string>();
+    const closed = collectDocumentedFields(
+      this.jsonSchema(operation?.requestBody?.content),
+      fields,
+    );
+    const body = fields.size === 0 ? null : { fields, closed };
+    this.bodyCache.set(route, body);
+    return body ?? undefined;
   }
 
-  /**
-   * Compile (once) and run a schema against a value; empty array = valid.
-   * `keepRequired` selects the request-body variant (presence enforced) vs the
-   * response-body variant (presence relaxed); the cache is keyed on both so the
-   * two compilations of one shared schema never collide.
-   */
+  /** Two caches, not one: a schema shared by a request and a response body compiles once per variant. */
   private check(schema: unknown, value: unknown, keepRequired: boolean): string[] {
     if (schema === undefined) {
       return [];
@@ -282,62 +466,23 @@ export class OpenApiValidator {
     return content?.["application/json"]?.schema;
   }
 
-  /**
-   * Validate one logged request and its response against the spec. Denied
-   * requests (deniedBy set: the 403/404 the permission gate returns) and mock
-   * VIOLATION 400s are EXCLUDED: those are the harness's own error shapes, not
-   * GitHub payloads, so the spec never documents them. Returns every violation
-   * found (0..n) so a run collects them all rather than stopping at the first.
-   */
-  validateRequest(request: LoggedRequest): OpenApiViolation[] {
-    if (request.offSpec) {
-      // A raw media type, a synthetic transport fault, or a chaos-corrupt body:
-      // deliberately off the contract, so neither status nor shape is checked.
-      return [];
-    }
-    if (request.deniedBy !== undefined) {
-      return []; // a permission denial, not a documented GitHub response
-    }
-    if (request.status < 100) {
-      // A non-HTTP status sentinel (e.g. a connection drop logs status 0);
-      // no documented response exists. Redundant with offSpec for the built-in
-      // faults, but kept so a bare sentinel is never mistaken for a real status.
-      return [];
-    }
-    if (request.status === 400 && isMockViolationBody(request.responseBody)) {
-      return []; // the mock's own contract-violation reply
-    }
-    if (request.pathname === "/graphql") {
-      // GraphQL is outside the OpenAPI descriptor entirely, so this branch is
-      // hand-written against the GraphQL wire contract - never a silent skip.
-      return this.validateGraphql(request);
-    }
+  /** The documented operation a REST request hits, or the violations (none for an upstream-gap route) that end its validation. */
+  private resolveOperation(request: LoggedRequest): ResolvedOperation | OpenApiViolation[] {
     const label = `${request.method} ${request.pathname}`;
     const template = this.matchTemplate(request.pathname);
     if (template === null) {
-      if (
-        UNDOCUMENTED_ROUTES.some(
-          (route) =>
-            endpointMethod(route) === request.method &&
-            pathMatches(endpointPath(route), request.pathname),
-        )
-      ) {
-        // A real endpoint GitHub's descriptor does not document (see
-        // UNDOCUMENTED_ROUTES): no schema exists, so nothing can be checked.
-        // Method-exact on purpose - an unlisted method on the same path is
-        // still an unknown route.
+      if (isUndocumentedRoute(request)) {
         return [];
       }
       return [
         {
           request: label,
           kind: "unknown-route",
-          detail: "path matches no template in the trimmed spec",
+          detail: "path matches no template in the descriptor slice",
         },
       ];
     }
-    const method = request.method.toLowerCase();
-    const operation = this.spec.paths[template]?.[method];
+    const operation = this.spec.paths[template]?.[request.method.toLowerCase()];
     if (!operation) {
       return [
         {
@@ -347,58 +492,73 @@ export class OpenApiValidator {
         },
       ];
     }
-    const violations: OpenApiViolation[] = [];
-    // Request body. Presence IS enforced (keepRequired true): a request body is
-    // small and author-controlled, so a missing required field is a real bug.
-    // The requestOffSpec tag exempts only the SCHEMA check: a handler sets it
-    // when rejecting a passthrough user typo the request schema forbids (an
-    // unknown rules[].type), and the mock answering GitHub's real 4xx is the
-    // behavior under test. The presence checks below stay active even for
-    // tagged requests - a missing required body, or a body sent to a bodyless
-    // operation, is a harness bug regardless of how the handler answered.
+    return { template, operation };
+  }
+
+  /**
+   * Request bodies keep `required`: they are small and author-controlled. requestOffSpec exempts only the
+   * schema check (a handler tags a passthrough user typo it answers with GitHub's real 4xx); a missing
+   * required body, or a body on a bodyless operation, stays a harness bug.
+   */
+  private requestBodyViolations(
+    request: LoggedRequest,
+    { template, operation }: ResolvedOperation,
+  ): OpenApiViolation[] {
+    const label = `${request.method} ${request.pathname}`;
     const requestBody = operation.requestBody;
     const requestSchema = this.jsonSchema(requestBody?.content);
-    if (request.body !== undefined) {
-      if (requestSchema !== undefined) {
-        if (request.requestOffSpec !== true) {
-          // Validate whatever the client sent - object, array, OR primitive. A
-          // primitive where the schema wants an object is real drift; skipping
-          // non-objects would fail open (the gap B1 flagged).
-          for (const detail of this.check(requestSchema, request.body, true)) {
-            violations.push({ request: label, kind: "request-body", detail });
-          }
-        }
-      } else if (requestBody === undefined && typeof request.body !== "string") {
-        // The operation documents NO request body at all (a GET/DELETE), yet the
-        // client sent a JSON value: GitHub accepts none there, so flag it. A
-        // string body is the raw/malformed-client case the harness exercises
-        // elsewhere, and an op that documents a body but no application/json
-        // schema (rare) has nothing to shape-check, so both fall through.
-        violations.push({
+    if (request.body === undefined) {
+      if (requestBody?.required !== true) {
+        return [];
+      }
+      return [
+        {
+          request: label,
+          kind: "request-body",
+          detail: `the spec marks the request body required for ${request.method} "${template}", but the client sent none`,
+        },
+      ];
+    }
+    if (requestSchema !== undefined) {
+      if (request.requestOffSpec === true) {
+        return [];
+      }
+      return this.check(requestSchema, request.body, true).map((detail) => ({
+        request: label,
+        kind: "request-body",
+        detail,
+      }));
+    }
+    // GitHub accepts no body here. A string body is the raw/malformed-client case exercised
+    // elsewhere, and an op documenting a body without a JSON schema has nothing to shape-check.
+    if (requestBody === undefined && typeof request.body !== "string") {
+      return [
+        {
           request: label,
           kind: "request-body",
           detail: `${request.method} "${template}" documents no request body, but the client sent one`,
-        });
-      }
-    } else if (requestBody?.required === true) {
-      // The operation documents a mandatory body but the client sent none: a
-      // real contract break (the mock/section omitted a required payload).
-      violations.push({
-        request: label,
-        kind: "request-body",
-        detail: `the spec marks the request body required for ${request.method} "${template}", but the client sent none`,
-      });
+        },
+      ];
     }
-    // Response status. GitHub's published spec routinely omits error statuses
-    // (especially 404s: many endpoints return one that the descriptor never
-    // lists), and the mock's absent-probe 404s / 409 conflicts are realistic
-    // GitHub behavior - the same rationale as the mock's own statusAllowed. So
-    // an undocumented status >= 400 is accepted silently (no body schema to
-    // check anyway). An undocumented status < 400 (a 2xx/3xx the spec does not
-    // list) is a HARD error: GitHub documents its success statuses, so serving
-    // an undocumented one means our EndpointDecl or the mock handler is wrong.
-    // This is the drift worth catching (e.g. a PUT that answers 201 where
-    // GitHub documents only 200).
+    return [];
+  }
+
+  /**
+   * GitHub's spec routinely omits error statuses (many 404s), so an undocumented >= 400 passes,
+   * matching the mock's statusAllowed. It documents its success statuses, so an undocumented
+   * 2xx/3xx means the EndpointDecl or the handler serves a status GitHub does not.
+   * server.ts leaves responseBody unset for what must not be checked, so anything here is a JSON
+   * body the spec should describe, primitives included.
+   *   documented schema           -> validated (presence relaxed, shapes checked)
+   *   success status, no content  -> a non-null body is a contract break; null is the empty 204
+   *   >= 400, no schema           -> not flagged: the spec omits most error bodies
+   */
+  private responseViolations(
+    request: LoggedRequest,
+    { template, operation }: ResolvedOperation,
+  ): OpenApiViolation[] {
+    const label = `${request.method} ${request.pathname}`;
+    const violations: OpenApiViolation[] = [];
     const response = operation.responses?.[String(request.status)];
     if (!response && request.status < 400) {
       violations.push({
@@ -407,52 +567,92 @@ export class OpenApiValidator {
         detail: `the spec lists no ${request.status} response for ${request.method} "${template}"; GitHub documents its success statuses, so an undocumented 2xx/3xx means the EndpointDecl or mock handler serves a status GitHub does not`,
       });
     }
-    // Response body SHAPE. server.ts leaves responseBody unset for the cases
-    // that must not be checked - raw media types, synthetic faults, off-spec
-    // chaos - so anything here is a JSON body the spec should describe,
-    // primitives included. Presence is relaxed (keepRequired false): the mock
-    // serves the subset of fields the action reads, but their SHAPES are
-    // checked. Three sub-cases:
-    //   - the documented status carries a JSON schema: validate against it.
-    //   - a documented SUCCESS status (< 400) is no-content (a 204, empty
-    //     `content`) yet the mock sent a NON-NULL body: a contract break (GitHub
-    //     sends none). A null body is the correct empty 204 and is fine.
-    //   - a >= 400 status with no schema: the spec routinely omits error bodies,
-    //     and a realistic error message body is acceptable, so it is not flagged
-    //     (mirrors the undocumented->=400 acceptance above).
     const body = request.responseBody;
-    if (body !== undefined && body !== null && response) {
-      const schema = this.jsonSchema(response.content);
-      if (schema !== undefined) {
-        for (const detail of this.check(schema, body, false)) {
-          violations.push({ request: label, kind: "response-body", detail });
-        }
-      } else if (request.status < 400 && isNoContent(response)) {
-        violations.push({
-          request: label,
-          kind: "response-body",
-          detail: `the spec documents no response content for ${request.status} on ${request.method} "${template}", but the mock sent a body`,
-        });
+    if (body === undefined || body === null || !response) {
+      return violations;
+    }
+    const schema = this.jsonSchema(response.content);
+    if (schema !== undefined) {
+      for (const detail of this.check(schema, body, false)) {
+        violations.push({ request: label, kind: "response-body", detail });
       }
+    } else if (request.status < 400 && isNoContent(response)) {
+      violations.push({
+        request: label,
+        kind: "response-body",
+        detail: `the spec documents no response content for ${request.status} on ${request.method} "${template}", but the mock sent a body`,
+      });
     }
     return violations;
   }
 
-  /** Validate an entire request log, flattening every request's violations. */
+  /**
+   * Every violation in one exchange, so a run collects them all. The harness's own shapes (denials,
+   * mock violations, off-spec bodies) are excluded: the spec never documents them.
+   */
+  validateRequest(request: LoggedRequest): OpenApiViolation[] {
+    if (isHarnessShape(request)) {
+      return [];
+    }
+    if (request.pathname === "/graphql") {
+      // The OpenAPI descriptor never covers /graphql, so this branch is hand-written, not a skip.
+      return this.validateGraphql(request);
+    }
+    const resolved = this.resolveOperation(request);
+    if (Array.isArray(resolved)) {
+      return resolved;
+    }
+    return [
+      ...this.requestBodyViolations(request, resolved),
+      ...this.responseViolations(request, resolved),
+    ];
+  }
+
   validateLog(requests: readonly LoggedRequest[]): OpenApiViolation[] {
     return requests.flatMap((request) => this.validateRequest(request));
   }
 
-  /**
-   * The /graphql exchange contract: the request must be a POST whose body
-   * carries {query: string, operationName: <a declared operation's name>,
-   * variables: object}, and the response must be an HTTP 200 whose body
-   * carries {data: object|null} plus an optional errors[] of
-   * {type: <a GRAPHQL_ERROR_TYPES member>, message: string} entries. Anything
-   * else is a finding, attributed like the OpenAPI checks: the request side
-   * as "request-body", the response side as "response-body", and a wrong
-   * method as "unknown-route".
-   */
+  /** The GraphQL request contract: a string `query`, a declared `operationName`, and a `variables` object. */
+  private graphqlRequestViolations(body: unknown, label: string): OpenApiViolation[] {
+    const violations: OpenApiViolation[] = [];
+    const request = body as
+      | { query?: unknown; operationName?: unknown; variables?: unknown }
+      | undefined;
+    if (typeof request?.query !== "string") {
+      violations.push({
+        request: label,
+        kind: "request-body",
+        detail: "the request body must carry a string `query`",
+      });
+    }
+    if (typeof request?.operationName !== "string") {
+      violations.push({
+        request: label,
+        kind: "request-body",
+        detail: "the request body must carry a string `operationName`",
+      });
+    } else if (!this.graphqlOpNames.has(request.operationName)) {
+      violations.push({
+        request: label,
+        kind: "request-body",
+        detail: `operationName "${request.operationName}" names no declared GraphQL operation`,
+      });
+    }
+    if (
+      typeof request?.variables !== "object" ||
+      request.variables === null ||
+      Array.isArray(request.variables)
+    ) {
+      violations.push({
+        request: label,
+        kind: "request-body",
+        detail: "the request body must carry a `variables` object",
+      });
+    }
+    return violations;
+  }
+
+  /** The GraphQL wire contract; findings take the OpenAPI kinds so a run reports them alike. */
   private validateGraphql(request: LoggedRequest): OpenApiViolation[] {
     const label = `${request.method} /graphql`;
     if (request.method !== "POST") {
@@ -464,127 +664,14 @@ export class OpenApiValidator {
         },
       ];
     }
-    const violations: OpenApiViolation[] = [];
-    const body = request.body as
-      | { query?: unknown; operationName?: unknown; variables?: unknown }
-      | undefined;
-    if (typeof body?.query !== "string") {
-      violations.push({
-        request: label,
-        kind: "request-body",
-        detail: "the request body must carry a string `query`",
-      });
-    }
-    if (typeof body?.operationName !== "string") {
-      violations.push({
-        request: label,
-        kind: "request-body",
-        detail: "the request body must carry a string `operationName`",
-      });
-    } else if (!this.graphqlOpNames.has(body.operationName)) {
-      violations.push({
-        request: label,
-        kind: "request-body",
-        detail: `operationName "${body.operationName}" names no declared GraphQL operation`,
-      });
-    }
-    if (
-      typeof body?.variables !== "object" ||
-      body.variables === null ||
-      Array.isArray(body.variables)
-    ) {
-      violations.push({
-        request: label,
-        kind: "request-body",
-        detail: "the request body must carry a `variables` object",
-      });
-    }
-    if (request.status !== 200) {
-      violations.push({
-        request: label,
-        kind: "response-body",
-        detail: `GraphQL responses are HTTP 200 (errors ride the body), but the mock answered ${request.status}`,
-      });
-    }
-    const response = request.responseBody as
-      | { data?: unknown; errors?: unknown }
-      | null
-      | undefined;
-    if (typeof response !== "object" || response === null) {
-      violations.push({
-        request: label,
-        kind: "response-body",
-        detail: "the response body must be an object",
-      });
-      return violations;
-    }
-    const data = response.data;
-    if (data !== null && (typeof data !== "object" || Array.isArray(data))) {
-      violations.push({
-        request: label,
-        kind: "response-body",
-        detail: "the response `data` must be an object or null",
-      });
-    }
-    if (response.errors !== undefined) {
-      if (!Array.isArray(response.errors) || response.errors.length === 0) {
-        violations.push({
-          request: label,
-          kind: "response-body",
-          detail: "the response `errors`, when present, must be a non-empty array",
-        });
-        return violations;
-      }
-      for (const entry of response.errors) {
-        const type = (entry as { type?: unknown } | null)?.type;
-        const message = (entry as { message?: unknown } | null)?.message;
-        if (
-          typeof type !== "string" ||
-          !(GRAPHQL_ERROR_TYPES as readonly string[]).includes(type)
-        ) {
-          violations.push({
-            request: label,
-            kind: "response-body",
-            detail: `errors[].type "${String(type)}" is not a known GraphQL error type [${GRAPHQL_ERROR_TYPES.join(", ")}]`,
-          });
-        }
-        if (typeof message !== "string") {
-          violations.push({
-            request: label,
-            kind: "response-body",
-            detail: "every errors[] entry must carry a string message",
-          });
-        }
-      }
-    }
-    return violations;
+    return [
+      ...this.graphqlRequestViolations(request.body, label),
+      ...graphqlResponseViolations(request, label),
+    ];
   }
 }
 
-/**
- * True when a documented response declares NO body content: either no `content`
- * object at all, or one with no media types (a 204-style empty response). The
- * mock returning a body against such a response is a contract break.
- */
-function isNoContent(response: { content?: Record<string, unknown> }): boolean {
-  return response.content === undefined || Object.keys(response.content).length === 0;
-}
-
-/** True when a 400 body is the mock's own violation shape, not a GitHub error. */
-function isMockViolationBody(body: unknown): boolean {
-  return (
-    typeof body === "object" &&
-    body !== null &&
-    typeof (body as Json).message === "string" &&
-    ((body as Json).message as string).startsWith(VIOLATION_PREFIX)
-  );
-}
-
-/**
- * The process-wide validator, compiled once from the trimmed spec on first
- * use. run.ts and fuzz.ts both funnel through the runner, which calls this, so
- * the spec is parsed and its schemas compiled a single time per process.
- */
+/** Compiled once per process: run.ts and fuzz.ts both reach it through the runner. */
 let shared: OpenApiValidator | undefined;
 export function sharedValidator(): OpenApiValidator {
   if (!shared) {
@@ -593,19 +680,7 @@ export function sharedValidator(): OpenApiValidator {
   return shared;
 }
 
-/**
- * Validate one request/response exchange against the trimmed spec, returning
- * plain error strings. A thin adapter over the shared validator for callers
- * that hold the request and its response body separately. The `responseBody`
- * argument, when it is anything OTHER than the omitted/undefined default,
- * overrides request.responseBody - an explicit `null` counts as supplied and
- * overrides (the empty-204 case), whereas omitting the argument (or passing
- * `undefined`) falls back to the request's own field. Using a distinct sentinel
- * rather than `??` is what lets an explicit null win instead of silently
- * falling through. Denied, mock-violation, off-spec, and sentinel exchanges
- * return no errors, matching validateRequest.
- */
-const NOT_PROVIDED = Symbol("responseBody-not-provided");
+/** validateRequest for callers holding the response body apart from the request. */
 export function validateExchange(
   request: LoggedRequest & { body?: unknown },
   responseBody: unknown = NOT_PROVIDED,

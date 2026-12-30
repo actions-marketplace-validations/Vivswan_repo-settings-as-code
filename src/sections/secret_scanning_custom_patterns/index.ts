@@ -1,47 +1,47 @@
 /**
- * `secret_scanning_custom_patterns:` section - repository-level secret
- * scanning custom patterns, matched by exact name. The name is immutable
- * upstream (the update PATCH takes no name field), so a renamed entry is
- * created under the new name while the old pattern follows the undeclared
- * policy: deleted under `undeclared: delete`, kept and noted under the
- * default keep. Undeclared patterns are KEPT by default:
- * removing a pattern disposes of its alerts, so deletion stays a human
- * opt-in through the wrapped `undeclared: delete` form. Every delete this
- * action issues asks GitHub to RESOLVE the pattern's alerts
- * (post_delete_action: "resolve_alerts"), never to delete them: a settings
- * change must not destroy alert history, and resolved alerts keep the
- * audit trail.
+ * The pattern name is immutable upstream (the PATCH takes no name field), so a renamed entry is a
+ * create under the new name while the old pattern follows the undeclared policy. Bespoke, not on
+ * listSection: creates and deletes are bulk writes over the collection path, and the PATCH carries a version.
  *
- * Writes ride the pattern's custom_pattern_version (optimistic
- * concurrency) whenever GitHub supplies one: the list GET carries each live
- * pattern's version, the PATCH/DELETE send it back, and a pattern edited on
- * GitHub between this run's read and its write answers 412 instead of
- * clobbering the edit. A version-less live pattern (the GET marks the field
- * optional and nullable) writes without the check, as the API allows.
+ * undeclared pattern  -> KEPT by default: removing a pattern disposes of its alerts
+ * every DELETE        -> post_delete_action "resolve_alerts", never delete_alerts: a settings change must not destroy alert history
+ * PATCH and DELETE    -> carry custom_pattern_version when GitHub supplies one; a pattern edited between read and write answers 412
  */
 
+import { isDeepStrictEqual } from "node:util";
+import { ok, Result } from "neverthrow";
 import { z } from "zod";
-import type { EndpointDecl } from "../contract/endpoints.js";
-import { parseLive } from "../contract/live.js";
+import { agree } from "../../text.js";
+import type { UndeclaredPolicy } from "../../types.js";
 import {
-  beginRun,
-  defaultUndeclaredPolicy,
-  loosen,
-  type SectionModule,
-  type SectionResult,
+  missingDrift,
   undeclaredDrift,
   undeclaredNote,
   undeclaredPolicy,
+  valueDrift,
+} from "../contract/drift.js";
+import { type EndpointDecl, expand } from "../contract/endpoints.js";
+import type { SectionFailure } from "../contract/errors.js";
+import { identifiedBy } from "../contract/keyed-list.js";
+import { liveByIdentity, liveIdentity } from "../contract/live.js";
+import {
+  defaultUndeclaredPolicy,
+  type SectionMeta,
+  type SectionModule,
+  type SectionSnapshot,
 } from "../contract/module.js";
 import type { SectionPermission } from "../contract/permissions.js";
-import { call, listAll, rejectDuplicates } from "../contract/requests.js";
-import { knobbed } from "../shared/schema-helpers.js";
+import type { Item, Pinned } from "../contract/pin.js";
+import { hasDrift, type PlannedOp, type SectionPlan } from "../contract/plan.js";
+import { knobbed, routed } from "../shared/schema-helpers.js";
+import { knobbedSnapshot, projectOntoSchema } from "../shared/snapshot-helpers.js";
 import { SecretScanningPatternConfig } from "./schema.js";
+
+const key = "secret_scanning_custom_patterns";
 
 const permission: SectionPermission = { repo: ["secret_scanning_alerts"] };
 
-/** The subset of the known entry keys the update PATCH accepts (everything but the immutable name). */
-const UPDATABLE_KEYS = [
+export const UPDATABLE_KEYS = [
   "pattern",
   "start_delimiter",
   "end_delimiter",
@@ -50,31 +50,27 @@ const UPDATABLE_KEYS = [
 ] as const;
 type UpdatableKey = (typeof UPDATABLE_KEYS)[number];
 
-/**
- * A 403/404 on this family is ambiguous: it can also mean secret scanning
- * itself is off for the repository, not that the token lacks the grant.
- */
+/** Every route's denial hint: secret scanning switched off answers the same 404 as a missing grant. */
 const NOT_ENABLED_HINT =
   "a 404 can also mean secret scanning is not enabled for the repository (it requires GitHub Advanced Security on private repositories)";
 
-/**
- * The 412 advice both versioned writes share (see the module doc); exported
- * so the troubleshooting guide's verbatim quote is test-pinned.
- */
+/** Exported so the troubleshooting guide's verbatim quote is test-pinned. */
 export const STALE_VERSION_HINT =
-  "the pattern changed on GitHub between this run's read and its write (stale custom_pattern_version); re-run the workflow";
+  "the pattern changed on GitHub between this run's read and its write (stale custom_pattern_version); re-run";
 
+/** The update and the remove both carry custom_pattern_version, so both can answer the 412 their hint names. */
 const ENDPOINTS = {
   list: {
     route: "GET /repos/{owner}/{repo}/secret-scanning/custom-patterns",
     statuses: { 200: "the custom-pattern list" },
     denialHint: NOT_ENABLED_HINT,
+    primaryRead: { notFound: "denied" },
   },
   create: {
     route: "POST /repos/{owner}/{repo}/secret-scanning/custom-patterns",
-    statuses: { 201: "patterns created" },
-    hints: {
-      422: "GitHub rejected a declared pattern - usually an invalid regular expression in one of its fields; the response names the rejected pattern",
+    statuses: {
+      201: "patterns created",
+      422: "GitHub refused a declared pattern, as a validation_errors map keyed by the pattern's index in the request",
     },
     denialHint: NOT_ENABLED_HINT,
   },
@@ -92,7 +88,8 @@ const ENDPOINTS = {
   },
 } as const satisfies Record<string, EndpointDecl>;
 
-/** The live GET-shape fields the handler reads; parsed at the boundary below. */
+type PatternOp = PlannedOp<typeof ENDPOINTS>;
+
 interface LivePattern {
   id: number;
   name: string;
@@ -100,23 +97,27 @@ interface LivePattern {
   fields: Partial<Record<UpdatableKey, unknown>>;
 }
 
-/**
- * One live list entry, parsed loudly at the boundary (parseLive): an entry
- * without a string name or a numeric id cannot be reconciled at all, so it
- * is a contract violation, not something to skip. The version is genuinely
- * OPTIONAL (the GET marks it optional and nullable, and the write bodies
- * accept a null or absent version): a version-less pattern simply forgoes
- * optimistic concurrency, exactly where GitHub declines to offer it - but a
- * PRESENT non-string version must not silently bypass the 412 protection,
- * so only string/null/absent parse.
- */
+// A null or absent version is the API's own version-less form (no optimistic concurrency), but a PRESENT value of any other type must not bypass it.
 const LivePatternEntry = z.looseObject({
   id: z.number(),
   name: z.string(),
   custom_pattern_version: z.string().nullish(),
 });
 
-/** Project one parsed entry onto the fields the reconciliation reads. */
+type _LivePatternEntryPin = Pinned<typeof LivePatternEntry, Item<typeof ENDPOINTS.list>>;
+
+/** The bulk create's 422 body as the API description spells it (every field optional), keyed by the pattern's index in the request. */
+const CreateRefusal = z.object({
+  validation_errors: z.record(
+    z.string(),
+    z.object({
+      errors: z
+        .array(z.object({ code: z.string().optional(), message: z.string().optional() }))
+        .optional(),
+    }),
+  ),
+});
+
 function liveFrom(entry: z.infer<typeof LivePatternEntry>): LivePattern {
   const fields: Partial<Record<UpdatableKey, unknown>> = {};
   for (const key of UPDATABLE_KEYS) {
@@ -133,25 +134,235 @@ function liveFrom(entry: z.infer<typeof LivePatternEntry>): LivePattern {
   };
 }
 
-/** The POST body entry for one declared pattern: name, pattern, and the declared optionals. */
-function createBody(declared: SecretScanningPatternConfig): Record<string, unknown> {
-  const body: Record<string, unknown> = { name: declared.name, pattern: declared.pattern };
-  for (const key of UPDATABLE_KEYS) {
-    if (declared[key] !== undefined) {
-      body[key] = declared[key];
+function declaredFields(declared: SecretScanningPatternConfig): Record<string, string | string[]> {
+  return Object.fromEntries(
+    UPDATABLE_KEYS.flatMap((key) => {
+      const value = declared[key];
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
+}
+
+function createBody(declared: SecretScanningPatternConfig): Record<string, string | string[]> {
+  return { name: declared.name, pattern: declared.pattern, ...declaredFields(declared) };
+}
+
+function deleteBody(pattern: LivePattern): { pattern_id: number; custom_pattern_version?: string } {
+  return pattern.version === undefined
+    ? { pattern_id: pattern.id }
+    : { pattern_id: pattern.id, custom_pattern_version: pattern.version };
+}
+
+/** The GET marks the lists nullable, so a live null/absent LIST equals a declared [], or [] would PATCH on every run. */
+function matches(declaredValue: string | string[], liveValue: unknown): boolean {
+  const liveComparable =
+    Array.isArray(declaredValue) && (liveValue === undefined || liveValue === null)
+      ? []
+      : liveValue;
+  return isDeepStrictEqual(liveComparable, declaredValue);
+}
+
+function patternsByName<T extends { id: number; name: string }>(
+  section: SectionMeta,
+  live: readonly T[],
+): Result<Map<string, T>, SectionFailure> {
+  return liveByIdentity(
+    section,
+    "secret scanning custom pattern",
+    live,
+    (p) => p.name,
+    (p) => liveIdentity(p.name, { pattern_id: p.id }),
+  );
+}
+
+/** The PATCH for a declared pattern whose live fields diverge, or undefined when every declared field matches. */
+function updateOp(
+  entry: SecretScanningPatternConfig,
+  existing: LivePattern,
+): PatternOp | undefined {
+  const divergent = Object.entries(declaredFields(entry)).filter(
+    ([field, value]) => !matches(value, existing.fields[field as UpdatableKey]),
+  );
+  const drift = divergent.map(([field, value]) => {
+    const liveValue = existing.fields[field as UpdatableKey];
+    // JSON.stringify(undefined) is not a string; spell absence out.
+    const liveRendered = liveValue === undefined ? "(absent)" : JSON.stringify(liveValue);
+    return valueDrift(`${key}[${entry.name}].${field}`, JSON.stringify(value), liveRendered);
+  });
+  if (!hasDrift(drift)) {
+    return undefined;
+  }
+
+  return {
+    role: "update",
+    params: { pattern_id: String(existing.id) },
+    // The PATCH body REQUIRES the version key but accepts null: a version-less live pattern
+    // writes without the concurrency check.
+    payload: {
+      custom_pattern_version: existing.version ?? null,
+      ...Object.fromEntries(divergent),
+    },
+    describe: `updating secret scanning pattern "${existing.name}"`,
+    drift,
+    change: `updated secret scanning custom pattern "${existing.name}"`,
+  };
+}
+
+/**
+ * The sentences a create's 422 line ends in. An entry of the described shape under an index of the request names its
+ * pattern, a clause per error (the bare label without one); any other answer names none and gets the generic line.
+ */
+function createRefusalAdvice(
+  body: string,
+  toCreate: readonly SecretScanningPatternConfig[],
+): string {
+  const parsed: unknown = Result.fromThrowable(JSON.parse)(body).unwrapOr(undefined);
+  const refused = CreateRefusal.safeParse(parsed).data?.validation_errors ?? {};
+  const named = Object.entries(refused).flatMap(([index, { errors = [] }]) => {
+    const pattern = toCreate[Number(index)];
+    if (pattern === undefined) {
+      return [];
+    }
+
+    const label = `${key}[${pattern.name}]`;
+    return errors.length === 0
+      ? [label]
+      : errors.map(({ code, message }) => {
+          const coded = code === undefined ? "" : ` (${code})`;
+          const said = message === undefined ? "" : `: ${message}`;
+          return `${label}${coded}${said}`;
+        });
+  });
+  if (named.length === 0) {
+    return "GitHub did not say which pattern it refused; check the regular expressions of the patterns named above";
+  }
+
+  return `GitHub refused ${named.join("; ")}. Fix each named pattern in the settings file to satisfy GitHub's message`;
+}
+
+/** The one bulk create, its drift and change lines one per pattern; undefined with nothing to create. */
+function createOp(
+  toCreate: readonly SecretScanningPatternConfig[],
+  path: string,
+): PatternOp | undefined {
+  const [first, ...rest] = toCreate;
+  if (first === undefined) {
+    return undefined;
+  }
+
+  const missing = (p: SecretScanningPatternConfig): string => missingDrift(`${key}[${p.name}]`);
+  const created = (p: SecretScanningPatternConfig): string =>
+    `created secret scanning custom pattern "${p.name}"`;
+  const describe = `creating secret scanning ${agree(toCreate.length, "pattern", "patterns")} ${toCreate.map((p) => `"${p.name}"`).join(", ")}`;
+  return {
+    role: "create",
+    payload: { patterns: toCreate.map(createBody) },
+    describe,
+    drift: [missing(first), ...rest.map(missing)],
+    tolerate: {
+      statuses: [422],
+      outcome: (error) => {
+        const advice = createRefusalAdvice(error.body, toCreate);
+        const docs = error.documentationUrl
+          ? `. The fields and values this endpoint accepts are documented at ${error.documentationUrl}`
+          : "";
+        return {
+          failure: `${key}: ${describe} failed - POST ${path}: ${error.status} ${error.message}. ${advice}${docs}`,
+        };
+      },
+    },
+    change: () => ok([created(first), ...rest.map(created)] as const),
+  };
+}
+
+/** The one bulk delete of the undeclared patterns, their alerts resolved; undefined with nothing to delete. */
+function deleteOp(
+  toDelete: readonly LivePattern[],
+  listDefault: UndeclaredPolicy,
+): PatternOp | undefined {
+  const [first, ...rest] = toDelete;
+  if (first === undefined) {
+    return undefined;
+  }
+
+  const undeclared = (p: LivePattern): string =>
+    undeclaredDrift(listDefault, {
+      label: `${key}[${p.name}]`,
+      action: "DELETE it and resolve its alerts",
+    });
+  const deleted = (p: LivePattern): string =>
+    `DELETED undeclared secret scanning custom pattern "${p.name}" (alerts resolved, not deleted)`;
+  // post_delete_action is ALWAYS "resolve_alerts": this action never destroys alert history
+  // (upstream defaults to delete_alerts), and there is no user knob.
+  return {
+    role: "remove",
+    payload: { patterns: toDelete.map(deleteBody), post_delete_action: "resolve_alerts" },
+    describe: `deleting undeclared secret scanning ${agree(toDelete.length, "pattern", "patterns")} ${toDelete.map((p) => `"${p.name}"`).join(", ")}`,
+    drift: [undeclared(first), ...rest.map(undeclared)],
+    change: () => ok([deleted(first), ...rest.map(deleted)] as const),
+  };
+}
+
+/** The declared walk: an entry with no live pattern goes to the bulk create, the rest PATCH where their fields diverge. */
+function declaredWrites(
+  desired: readonly SecretScanningPatternConfig[],
+  liveByName: ReadonlyMap<string, LivePattern>,
+): { toCreate: SecretScanningPatternConfig[]; updates: PatternOp[] } {
+  const toCreate: SecretScanningPatternConfig[] = [];
+  const updates: PatternOp[] = [];
+  for (const entry of desired) {
+    const existing = liveByName.get(entry.name);
+    if (existing === undefined) {
+      toCreate.push(entry);
+      continue;
+    }
+
+    const update = updateOp(entry, existing);
+    if (update !== undefined) {
+      updates.push(update);
     }
   }
-  return body;
+
+  return { toCreate, updates };
+}
+
+/** The live patterns nobody declared, for the bulk delete; under the keep policy each earns a note on `plan` instead. */
+function undeclaredPatterns(
+  live: readonly LivePattern[],
+  declaredNames: ReadonlySet<string>,
+  policy: UndeclaredPolicy,
+  plan: SectionPlan<PatternOp>,
+): LivePattern[] {
+  const toDelete: LivePattern[] = [];
+  for (const pattern of live) {
+    if (declaredNames.has(pattern.name)) {
+      continue;
+    }
+
+    if (policy === "keep") {
+      plan.notes.push(
+        undeclaredNote({
+          subject: `secret scanning custom pattern "${pattern.name}"`,
+          action: "DELETE it (its alerts are then resolved, not deleted)",
+        }),
+      );
+      continue;
+    }
+
+    toDelete.push(pattern);
+  }
+
+  return toDelete;
 }
 
 export const secretScanningPatternsSection = {
-  key: "secret_scanning_custom_patterns",
+  // Verbatim: GitHub matches pattern names exactly.
+  ...identifiedBy(key, "name", "custom pattern"),
   undeclaredDefault: "keep",
   permission,
   endpoints: ENDPOINTS,
-  shape: loosen(knobbed(SecretScanningPatternConfig)),
-  // Closed surface: the POST/PATCH bodies carry only the six declared
-  // fields, so an extra key has no destination and can only be a typo.
+  shape: routed(knobbed(SecretScanningPatternConfig)),
+  // The POST/PATCH bodies carry only the six declared fields, so an extra key has no destination and can only be a typo.
   closedSurface: {
     known: {
       name: true,
@@ -161,162 +372,47 @@ export const secretScanningPatternsSection = {
       must_match: true,
       must_not_match: true,
     },
-    describe: (p) => p.name,
     consequence:
       'the pattern endpoints accept no other field - in particular "state" and "push_protection_enabled" are read-only through this API surface - so the key would be dropped silently and never converge',
   },
-  async run(ctx, declared): Promise<SectionResult> {
-    const run = beginRun(ctx);
-    const { policy, entries: desired } = undeclaredPolicy(declared, defaultUndeclaredPolicy(this));
-    rejectDuplicates(
-      this,
-      desired,
-      (p) => p.name,
-      (p) => p.name,
-    );
-    const live = parseLive(
-      this,
-      ENDPOINTS.list,
-      z.array(LivePatternEntry),
-      await listAll(ctx, this, ENDPOINTS.list),
-    ).map(liveFrom);
-    const liveByName = new Map(live.map((p) => [p.name, p]));
+  async plan(ctx, declared) {
+    const listDefault = defaultUndeclaredPolicy(this);
+    const { policy, entries: desired } = undeclaredPolicy(declared, listDefault);
+    return ctx.read.list
+      .listAll(LivePatternEntry)
+      .map((entries) => entries.map(liveFrom))
+      .andThen((live) =>
+        patternsByName(this, live).map((liveByName) => {
+          const declaredNames = new Set(desired.map((p) => p.name));
+          const plan: SectionPlan<PatternOp> = { ops: [], notes: [], drift: [] };
+          const { toCreate, updates } = declaredWrites(desired, liveByName);
+          const toDelete = undeclaredPatterns(live, declaredNames, policy, plan);
 
-    // Resolve EVERYTHING before the first write - parseLive rejected any
-    // off-contract entry above, and every extraction runs in THIS planning
-    // pass - so a failure between the bulk POST, the PATCHes, and the bulk
-    // DELETE can only be GitHub's own rejection, never a half-applied run
-    // this section could have avoided.
-    const toCreate: SecretScanningPatternConfig[] = [];
-    const toUpdate: Array<{
-      live: LivePattern;
-      divergent: Record<string, unknown>;
-    }> = [];
-    const declaredNames = new Set(desired.map((p) => p.name));
+          const create = createOp(toCreate, expand(ENDPOINTS.create, ctx));
+          if (create !== undefined) {
+            plan.ops.push(create);
+          }
+          plan.ops.push(...updates);
+          const remove = deleteOp(toDelete, listDefault);
+          if (remove !== undefined) {
+            plan.ops.push(remove);
+          }
 
-    for (const declared of desired) {
-      const existing = liveByName.get(declared.name);
-      if (!existing) {
-        toCreate.push(declared);
-        if (run.check) {
-          run.result.drift.push(
-            `secret_scanning_custom_patterns[${declared.name}]: missing - declared in the settings file but not on the repo; apply will create it`,
-          );
-        }
-        continue;
-      }
-      // Only DECLARED fields are compared: an omitted optional keeps
-      // whatever the live pattern carries, per the declared-keys-only tenet.
-      // The must_match/must_not_match lists compare in order (serialized),
-      // like every other full-payload list in this action - except that a
-      // live null/absent LIST equals a declared []: the GET marks the
-      // lists nullable, so without this a declared [] against a null would
-      // PATCH [] on every run (forever, if GitHub stores [] back as null).
-      // A declared [] against a live ["a"] still clears it.
-      const divergent: Record<string, unknown> = {};
-      for (const key of UPDATABLE_KEYS) {
-        const declaredValue = declared[key];
-        if (declaredValue === undefined) {
-          continue;
-        }
-        const liveValue = existing.fields[key];
-        const liveComparable =
-          Array.isArray(declaredValue) && (liveValue === undefined || liveValue === null)
-            ? []
-            : liveValue;
-        if (JSON.stringify(liveComparable) === JSON.stringify(declaredValue)) {
-          continue;
-        }
-        divergent[key] = declaredValue;
-        if (run.check) {
-          // JSON.stringify(undefined) is not a string; spell absence out.
-          const liveRendered = liveValue === undefined ? "(absent)" : JSON.stringify(liveValue);
-          run.result.drift.push(
-            `secret_scanning_custom_patterns[${declared.name}].${key}: declared ${JSON.stringify(declaredValue)} != live ${liveRendered}; apply will set the declared value`,
-          );
-        }
-      }
-      if (Object.keys(divergent).length > 0) {
-        toUpdate.push({ live: existing, divergent });
-      }
-    }
-
-    // Undeclared live patterns - a renamed-away one included: a declared
-    // name matching nothing stays a create even when an undeclared live
-    // pattern carries identical fields (no rename inference; the name is
-    // the identity).
-    const toDelete: LivePattern[] = [];
-    for (const pattern of live) {
-      if (declaredNames.has(pattern.name)) {
-        continue;
-      }
-      if (policy === "keep") {
-        run.result.notes.push(
-          undeclaredNote({
-            subject: `secret scanning custom pattern "${pattern.name}"`,
-            action: "DELETE it (its alerts are then resolved, not deleted)",
-          }),
-        );
-        continue;
-      }
-      if (run.check) {
-        run.result.drift.push(
-          undeclaredDrift(defaultUndeclaredPolicy(this), {
-            label: `secret_scanning_custom_patterns[${pattern.name}]`,
-            action: "DELETE it and resolve its alerts",
-          }),
-        );
-      } else {
-        toDelete.push(pattern);
-      }
-    }
-    if (run.check) {
-      return run.result;
-    }
-
-    if (toCreate.length > 0) {
-      // ONE bulk POST for every missing pattern.
-      await call(ctx, this, ENDPOINTS.create, {
-        payload: { patterns: toCreate.map(createBody) },
-        describe: `creating secret scanning pattern(s) ${toCreate.map((p) => `"${p.name}"`).join(", ")}`,
-      });
-      for (const declared of toCreate) {
-        run.result.changes.push(`created secret scanning custom pattern "${declared.name}"`);
-      }
-    }
-    for (const { live: existing, divergent } of toUpdate) {
-      await call(ctx, this, ENDPOINTS.update, {
-        params: { pattern_id: String(existing.id) },
-        // The PATCH body REQUIRES the version key but accepts null: a
-        // version-less live pattern (predating the versioning field) writes
-        // without the concurrency check, as GitHub itself allows.
-        payload: { custom_pattern_version: existing.version ?? null, ...divergent },
-        describe: `updating secret scanning pattern "${existing.name}"`,
-      });
-      run.result.changes.push(`updated secret scanning custom pattern "${existing.name}"`);
-    }
-    if (toDelete.length > 0) {
-      // ONE bulk DELETE. post_delete_action is ALWAYS "resolve_alerts", by
-      // policy: this action never destroys alert history (upstream defaults
-      // to delete_alerts), and there is no user knob. A version-less
-      // pattern's entry omits the optional version field.
-      await call(ctx, this, ENDPOINTS.remove, {
-        payload: {
-          patterns: toDelete.map((p) =>
-            p.version === undefined
-              ? { pattern_id: p.id }
-              : { pattern_id: p.id, custom_pattern_version: p.version },
-          ),
-          post_delete_action: "resolve_alerts",
-        },
-        describe: `deleting undeclared secret scanning pattern(s) ${toDelete.map((p) => `"${p.name}"`).join(", ")}`,
-      });
-      for (const pattern of toDelete) {
-        run.result.changes.push(
-          `DELETED undeclared secret scanning custom pattern "${pattern.name}" (alerts resolved, not deleted)`,
-        );
-      }
-    }
-    return run.result;
+          return plan;
+        }),
+      );
   },
-} satisfies SectionModule<"secret_scanning_custom_patterns">;
+  async snapshot(ctx) {
+    return ctx.read.list.listAll(LivePatternEntry).andThen((live) => {
+      if (live.length === 0) {
+        return ok<SectionSnapshot<typeof key>, SectionFailure>({ value: undefined, notes: [] });
+      }
+      return patternsByName(this, live).map((): SectionSnapshot<typeof key> => {
+        const entries = live.map((pattern) =>
+          projectOntoSchema(SecretScanningPatternConfig, pattern),
+        );
+        return { value: knobbedSnapshot(this, entries), notes: [] };
+      });
+    });
+  },
+} satisfies SectionModule<"secret_scanning_custom_patterns", typeof ENDPOINTS>;

@@ -1,12 +1,8 @@
-/**
- * Unit test for the endpoint-coverage tripwire's pure logic: attributing mock
- * requests to registered routes and computing cold routes against an injected
- * route set (so the test does not depend on the live endpoint count).
- */
-
 import { describe, expect, test } from "bun:test";
+import { err, ok } from "neverthrow";
 import {
   coldRoutes,
+  type RouteRegistry,
   recordHits,
   registeredRoutes,
 } from "../../.github/scripts/check-endpoint-coverage.js";
@@ -23,6 +19,7 @@ const ROUTES = [
   },
   { kind: "rest", key: "teams.org", method: "GET", path: "/orgs/{org}" },
   { kind: "graphql", key: "repository.gToggles", opName: "RepoToggles" },
+  { kind: "graphql", key: "environments.gPin", opName: "PinEnvironment" },
 ] satisfies Parameters<typeof recordHits>[1];
 
 function req(method: string, pathname: string): LoggedRequest {
@@ -30,40 +27,51 @@ function req(method: string, pathname: string): LoggedRequest {
 }
 
 describe("registeredRoutes", () => {
-  test("splits each registered endpoint into key, method, and path template", () => {
-    const routes = registeredRoutes();
-    expect(routes.length).toBeGreaterThan(10);
-    const labelsList = routes.find((r) => r.key === "labels.list");
-    expect(labelsList?.kind).toBe("rest");
-    expect(labelsList?.kind === "rest" && labelsList.method).toBe("GET");
-    expect(labelsList?.kind === "rest" && labelsList.path).toBe("/repos/{owner}/{repo}/labels");
+  // The gate's one negative control: a registry that regressed to nothing would otherwise read "0/0 routes hit" and exit 0.
+  test.each<[name: string, registry: RouteRegistry, result: ReturnType<typeof registeredRoutes>]>([
+    [
+      "an empty registry is refused naming the fix",
+      { endpoints: {}, graphqlOps: {} },
+      err(
+        "no routes registered: allEndpoints() and allGraphqlOps() returned nothing, so the coverage gate would pass vacuously; fix the registry (src/sections/registry.ts) or the import in .github/scripts/check-endpoint-coverage.ts",
+      ),
+    ],
+    [
+      "a populated registry is split into key, method, and path template, REST before GraphQL",
+      {
+        endpoints: { "labels.list": { route: "GET /repos/{owner}/{repo}/labels" } },
+        graphqlOps: { "repository.gToggles": { name: "RepoToggles" } },
+      },
+      ok([
+        { kind: "rest", key: "labels.list", method: "GET", path: "/repos/{owner}/{repo}/labels" },
+        { kind: "graphql", key: "repository.gToggles", opName: "RepoToggles" },
+      ]),
+    ],
+  ])("%s", (_name, registry, result) => {
+    expect(registeredRoutes(registry)).toEqual(result);
   });
 });
 
 describe("recordHits", () => {
-  test("attributes a concrete request to its route template", () => {
+  test("attributes each request to the route with its method and path template, accumulating across calls", () => {
     const hit = new Set<string>();
-    recordHits([req("GET", "/repos/o/r/labels")], ROUTES, hit);
+    recordHits([req("GET", "/repos/o/r/labels"), req("GET", "/repos/o/r/unknown")], ROUTES, hit);
     expect(hit).toEqual(new Set(["labels.list"]));
-  });
-
-  test("distinguishes method and path (POST vs GET, param vs collection)", () => {
-    const hit = new Set<string>();
+    // A route already hit precedes the ones these requests reach, so a scan that stops at it misses them.
     recordHits(
-      [req("POST", "/repos/o/r/labels"), req("PATCH", "/repos/o/r/labels/bug")],
+      [
+        req("POST", "/repos/o/r/labels"),
+        req("PATCH", "/repos/o/r/labels/bug"),
+        req("GET", "/orgs/acme"),
+      ],
       ROUTES,
       hit,
     );
-    expect(hit).toEqual(new Set(["labels.create", "labels.update"]));
-  });
-
-  test("a request matching no route records nothing", () => {
-    const hit = new Set<string>();
-    recordHits([req("GET", "/repos/o/r/unknown")], ROUTES, hit);
-    expect(hit.size).toBe(0);
+    expect(hit).toEqual(new Set(["labels.list", "labels.create", "labels.update", "teams.org"]));
   });
 
   test("a GraphQL request attributes by the logged operationName, never the path", () => {
+    // Two GraphQL routes share the one path, so a match on the path would attribute both.
     const hit = new Set<string>();
     recordHits(
       [
@@ -76,26 +84,17 @@ describe("recordHits", () => {
     );
     expect(hit).toEqual(new Set(["repository.gToggles"]));
   });
-
-  test("accumulates across calls without double counting", () => {
-    const hit = new Set<string>();
-    recordHits([req("GET", "/repos/o/r/labels")], ROUTES, hit);
-    recordHits([req("GET", "/repos/x/y/labels"), req("GET", "/orgs/acme")], ROUTES, hit);
-    expect(hit).toEqual(new Set(["labels.list", "teams.org"]));
-  });
 });
 
 describe("coldRoutes", () => {
   test("names every route no request reached, sorted by key", () => {
-    const hit = new Set(["labels.list", "teams.org"]);
+    // The cold routes sit in ROUTES as labels.create, teams.org, repository.gToggles, environments.gPin: not key order.
+    const hit = new Set(["labels.list", "labels.update"]);
     expect(coldRoutes(hit, ROUTES)).toEqual([
+      "environments.gPin",
       "labels.create",
-      "labels.update",
       "repository.gToggles",
+      "teams.org",
     ]);
-  });
-
-  test("returns empty when every route was hit", () => {
-    expect(coldRoutes(new Set(ROUTES.map((r) => r.key)), ROUTES)).toEqual([]);
   });
 });

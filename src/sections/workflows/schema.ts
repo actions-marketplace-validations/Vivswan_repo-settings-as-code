@@ -1,18 +1,11 @@
 /** The `workflows:` section's schema slice; root src/schema.ts composes the SettingsFile property from it. */
 
 import { z } from "zod";
+import { open } from "../shared/schema-helpers.js";
 
-const WorkflowConfig = z
-  .object({
-    path: z.string().describe('Full ".github/workflows/ci.yml" or the bare "ci.yml" file name.'),
-    state: z
-      .enum(["active", "disabled"])
-      .describe('Desired state; every live disabled_* variant counts as "disabled".'),
-  })
-  .describe(
-    "One workflow's enable/disable state, keyed by its file path. Keys other than path and state are rejected (the enable/disable calls carry no payload, so an extra key could only be a typo).",
-  )
-  .meta({ id: "WorkflowConfig" });
+const WorkflowConfig = open({
+  path: z.string(),
+  state: z.enum(["active", "disabled"]),
+}).meta({ id: "WorkflowConfig" });
 
-/** The `workflows:` document slice: the entry list the document composes from. */
 export const WorkflowsConfig = z.array(WorkflowConfig);

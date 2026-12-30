@@ -1,161 +1,249 @@
-/**
- * Unit tests for the OpenAPI validator, run under the normal `bun test` suite.
- * They exercise the validator directly against the fetched trimmed spec with
- * hand-built LoggedRequest objects (no server, no subprocess), so the schema
- * preprocessing, path/method matching, body checks, and the denial/violation
- * exclusions are pinned without depending on the mock's runtime.
- */
-
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { endpointMethod, endpointPath } from "../../../src/sections/contract/endpoints.js";
-import { allEndpoints } from "../../../src/sections/registry.js";
+import { allEndpoints, type TaggedEndpoint } from "../../../src/sections/registry.js";
 import type { LoggedRequest } from "../mock/contract.js";
-import { excludeUndocumented, UNDOCUMENTED_PATHS, USED_PATHS } from "./paths.js";
+import { excludeUndocumented } from "./paths.js";
 import {
+  loadSpec,
   OpenApiValidator,
+  type OpenApiViolation,
   pathMatches,
   sharedValidator,
   toJsonSchema,
+  trimDescriptor,
   validateExchange,
 } from "./validate.js";
 
-/** A LoggedRequest with sane defaults; each test overrides what it exercises. */
+/** The descriptor slice as the pageSize test reads it: operation and path-item parameters, inline (loadSpec() rejects any surviving $ref). */
+type DescriptorParameters = {
+  paths?: Record<
+    string,
+    Record<string, { parameters?: DescriptorParameter[] }> & { parameters?: DescriptorParameter[] }
+  >;
+};
+
+type DescriptorParameter = { name?: string; description?: string };
+
+/**
+ * The per_page cap an operation documents, or undefined when the descriptor omits the operation (the LFS routes) or
+ * the operation is not paginated. The cap is not machine-readable: it lives in the description prose, and an
+ * operation paginated without a stated cap takes the standard 100.
+ */
+function documentedPerPageCap(
+  spec: DescriptorParameters,
+  endpoint: TaggedEndpoint,
+): number | undefined {
+  const path = endpointPath(endpoint.route);
+  const method = endpointMethod(endpoint.route).toLowerCase();
+  const pathItem = spec.paths?.[path];
+  const operation = pathItem?.[method];
+  if (!operation) {
+    return undefined;
+  }
+  const parameters = [...(operation.parameters ?? []), ...(pathItem?.parameters ?? [])];
+  const perPage = parameters.find((p) => p.name === "per_page");
+  if (perPage === undefined) {
+    return undefined;
+  }
+  const capMatch = (perPage.description ?? "").match(/max(?:imum)?(?: of)? (\d+)/i);
+  return capMatch ? Number(capMatch[1]) : 100;
+}
+
 function req(overrides: Partial<LoggedRequest>): LoggedRequest {
   return { method: "GET", pathname: "/", query: "", status: 200, ...overrides };
 }
 
+const line = (violation: OpenApiViolation): string => `${violation.kind}: ${violation.detail}`;
+
+/** An empty `expected` pins a clean exchange; otherwise every pattern must match one finding line. */
+function expectFindings(lines: readonly string[], expected: readonly RegExp[]): void {
+  if (expected.length === 0) {
+    expect(lines).toEqual([]);
+    return;
+  }
+  for (const pattern of expected) {
+    expect(
+      lines.some((found) => pattern.test(found)),
+      `no finding matches ${pattern}`,
+    ).toBe(true);
+  }
+}
+
 describe("toJsonSchema", () => {
-  test("folds nullable:true into a type array", () => {
-    expect(toJsonSchema({ type: "string", nullable: true })).toEqual({ type: ["string", "null"] });
-  });
+  // GitHub's custom-property `value` schema is `oneOf [string, string[]]` with nullable: true and
+  // NO sibling type; a null value must validate.
+  const nullableOneOf = {
+    nullable: true,
+    oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+  };
+  const overlappingOneOf = {
+    oneOf: [
+      { type: "object", required: ["a"], properties: { a: { type: "string" } } },
+      { type: "object", required: ["b"], properties: { b: { type: "string" } } },
+    ],
+  };
 
-  test("appends null to an existing type array without duplicating", () => {
-    expect(toJsonSchema({ type: ["string", "number"], nullable: true })).toEqual({
-      type: ["string", "number", "null"],
-    });
-    expect(toJsonSchema({ type: ["string", "null"], nullable: true })).toEqual({
-      type: ["string", "null"],
-    });
-  });
-
-  test("a nullable enum gains null (the code-quality runner_type shape)", () => {
-    // GitHub spells nullable enums as nullable:true beside an enum WITHOUT
-    // null; the widened type alone cannot get null past the enum keyword.
-    expect(toJsonSchema({ type: "string", nullable: true, enum: ["standard", "labeled"] })).toEqual(
+  test.each<[label: string, args: Parameters<typeof toJsonSchema>, expected: unknown]>([
+    [
+      "folds nullable:true into a type array",
+      [{ type: "string", nullable: true }],
+      { type: ["string", "null"] },
+    ],
+    [
+      "appends null to an existing type array",
+      [{ type: ["string", "number"], nullable: true }],
+      { type: ["string", "number", "null"] },
+    ],
+    [
+      "does not duplicate a null already in the type array",
+      [{ type: ["string", "null"], nullable: true }],
+      { type: ["string", "null"] },
+    ],
+    [
+      "a nullable enum gains null (the code-quality runner_type shape)",
+      [{ type: "string", nullable: true, enum: ["standard", "labeled"] }],
       { type: ["string", "null"], enum: ["standard", "labeled", null] },
-    );
-    expect(toJsonSchema({ type: "string", nullable: true, enum: ["weekly", null] })).toEqual({
-      type: ["string", "null"],
-      enum: ["weekly", null],
-    });
-    // Not nullable: the enum stays as declared.
-    expect(toJsonSchema({ type: "string", enum: ["standard"] })).toEqual({
-      type: "string",
-      enum: ["standard"],
-    });
-  });
-
-  test("nullable without a type is dropped, not turned into a bare null type", () => {
-    // No `type` to extend, so nullable simply disappears (ajv treats a
-    // type-less schema as accept-anything, which is the safe reading).
-    expect(toJsonSchema({ nullable: true, description: "x" })).toEqual({ description: "x" });
-  });
-
-  test("nullable beside a bare oneOf gains a null branch (the custom property value shape)", () => {
-    // GitHub's custom-property `value` schema is `oneOf [string, string[]]`
-    // with nullable:true and NO sibling type; a null value must validate.
-    const input = {
-      nullable: true,
-      oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
-    };
-    // Request-body variant: oneOf survives, null matches exactly its branch.
-    expect(toJsonSchema(input, true)).toEqual({
-      oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "null" }],
-    });
-    // Relaxed variant: the oneOf becomes anyOf first and still gains null.
-    expect(toJsonSchema(input)).toEqual({
-      anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "null" }],
-    });
-  });
-
-  test("strips required from a response schema (presence relaxed) by default", () => {
-    expect(
-      toJsonSchema({ type: "object", required: ["id"], properties: { id: { type: "integer" } } }),
-    ).toEqual({
-      type: "object",
-      properties: { id: { type: "integer" } },
-    });
-  });
-
-  test("keeps required when keepRequired is set (request-body variant)", () => {
-    expect(
-      toJsonSchema(
-        { type: "object", required: ["id"], properties: { id: { type: "integer" } } },
+    ],
+    [
+      "a nullable enum already carrying null is not doubled",
+      [{ type: "string", nullable: true, enum: ["weekly", null] }],
+      { type: ["string", "null"], enum: ["weekly", null] },
+    ],
+    [
+      "a non-nullable enum is untouched",
+      [{ type: "string", enum: ["standard"] }],
+      { type: "string", enum: ["standard"] },
+    ],
+    [
+      // ajv treats a type-less schema as accept-anything, the safe reading.
+      "nullable without a type is dropped, not turned into a bare null type",
+      [{ nullable: true, description: "x" }],
+      { description: "x" },
+    ],
+    [
+      // GitHub spells a nullable object reference as nullable: true beside allOf [$ref] (label.archived_by);
+      // null must validate, and allOf cannot carry a null branch.
+      "nullable beside a bare allOf moves under an anyOf beside a null branch",
+      [
+        {
+          nullable: true,
+          description: "x",
+          allOf: [{ type: "object", properties: { login: { type: "string" } } }],
+        },
+      ],
+      {
+        description: "x",
+        anyOf: [
+          { allOf: [{ type: "object", properties: { login: { type: "string" } } }] },
+          { type: "null" },
+        ],
+      },
+    ],
+    [
+      // The wrapper admits null through its anyOf, not a type array; a second null branch on the outer oneOf
+      // would make null match two branches and fail exactly-one.
+      "a nullable oneOf whose branch is a nullable object reference gains no second null branch",
+      [
+        {
+          nullable: true,
+          oneOf: [{ nullable: true, allOf: [{ type: "object" }] }, { type: "string" }],
+        },
         true,
-      ),
-    ).toEqual({
-      type: "object",
-      required: ["id"],
-      properties: { id: { type: "integer" } },
-    });
-  });
-
-  test("strips annotation-only keywords ajv would choke on", () => {
-    const input = {
-      type: "object",
-      example: { a: 1 },
-      examples: [1, 2],
-      xml: { name: "thing" },
-      discriminator: { propertyName: "kind" },
-      properties: { a: { type: "integer", example: 5 } },
-    };
-    expect(toJsonSchema(input)).toEqual({
-      type: "object",
-      properties: { a: { type: "integer" } },
-    });
-  });
-
-  test("recurses through arrays and nested objects", () => {
-    const input = {
-      allOf: [
-        { type: "string", nullable: true },
-        { type: "object", example: {} },
       ],
-    };
-    expect(toJsonSchema(input)).toEqual({
-      allOf: [{ type: ["string", "null"] }, { type: "object" }],
-    });
-  });
-
-  test("leaves primitives untouched", () => {
-    expect(toJsonSchema("s")).toBe("s");
-    expect(toJsonSchema(3)).toBe(3);
-    expect(toJsonSchema(null)).toBe(null);
-  });
-
-  test("relaxed variant rewrites oneOf to anyOf (widened branches may overlap)", () => {
-    const input = {
-      oneOf: [
-        { type: "object", required: ["a"], properties: { a: { type: "string" } } },
-        { type: "object", required: ["b"], properties: { b: { type: "string" } } },
+      {
+        oneOf: [{ anyOf: [{ allOf: [{ type: "object" }] }, { type: "null" }] }, { type: "string" }],
+      },
+    ],
+    [
+      "nullable beside a bare oneOf gains a null branch (request variant keeps oneOf)",
+      [nullableOneOf, true],
+      {
+        oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "null" }],
+      },
+    ],
+    [
+      "nullable beside a bare oneOf gains a null branch (response variant widens to anyOf)",
+      [nullableOneOf],
+      {
+        anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "null" }],
+      },
+    ],
+    [
+      // Since 24.0.0 the string branch is itself nullable; a second null branch would fail exactly-one.
+      "a nullable oneOf whose branch already takes null gains no second null branch (the 24.0.0 value shape)",
+      [
+        {
+          nullable: true,
+          oneOf: [
+            { type: "string", nullable: true },
+            { type: "array", items: { type: "string" } },
+          ],
+        },
+        true,
       ],
-    };
-    // Response variant (keepRequired false): oneOf -> anyOf, required stripped.
-    expect(toJsonSchema(input)).toEqual({
-      anyOf: [
-        { type: "object", properties: { a: { type: "string" } } },
-        { type: "object", properties: { b: { type: "string" } } },
+      {
+        oneOf: [{ type: ["string", "null"] }, { type: "array", items: { type: "string" } }],
+      },
+    ],
+    [
+      "strips required from a response schema (presence relaxed) by default",
+      [{ type: "object", required: ["id"], properties: { id: { type: "integer" } } }],
+      { type: "object", properties: { id: { type: "integer" } } },
+    ],
+    [
+      "keeps required when keepRequired is set (request-body variant)",
+      [{ type: "object", required: ["id"], properties: { id: { type: "integer" } } }, true],
+      { type: "object", required: ["id"], properties: { id: { type: "integer" } } },
+    ],
+    [
+      "strips annotation-only keywords ajv would choke on",
+      [
+        {
+          type: "object",
+          example: { a: 1 },
+          examples: [1, 2],
+          xml: { name: "thing" },
+          discriminator: { propertyName: "kind" },
+          properties: { a: { type: "integer", example: 5 } },
+        },
       ],
-    });
-    // Request variant (keepRequired true): oneOf and required both preserved.
-    expect(toJsonSchema(input, true)).toEqual(input);
+      { type: "object", properties: { a: { type: "integer" } } },
+    ],
+    [
+      "recurses through arrays and nested objects",
+      [
+        {
+          allOf: [
+            { type: "string", nullable: true },
+            { type: "object", example: {} },
+          ],
+        },
+      ],
+      { allOf: [{ type: ["string", "null"] }, { type: "object" }] },
+    ],
+    ["leaves a string primitive untouched", ["s"], "s"],
+    ["leaves a number primitive untouched", [3], 3],
+    ["leaves null untouched", [null], null],
+    [
+      "relaxed variant rewrites oneOf to anyOf (widened branches may overlap)",
+      [overlappingOneOf],
+      {
+        anyOf: [
+          { type: "object", properties: { a: { type: "string" } } },
+          { type: "object", properties: { b: { type: "string" } } },
+        ],
+      },
+    ],
+    [
+      "the request variant keeps an overlapping oneOf as is",
+      [overlappingOneOf, true],
+      overlappingOneOf,
+    ],
+  ])("%s", (_label, args, expected) => {
+    expect(toJsonSchema(...args)).toEqual(expected);
   });
 
   test("a widened oneOf that would fail exactly-one passes as anyOf end to end", () => {
-    // A value matching BOTH branches fails oneOf (exactly-one) but passes the
-    // relaxed anyOf. Drive it through a real OpenApiValidator over a tiny spec
-    // (public API, no internals): a GET whose 200 schema is a oneOf.
     const spec = {
       paths: {
         "/repos/{owner}/{repo}/thing": {
@@ -190,11 +278,8 @@ describe("toJsonSchema", () => {
   });
 
   test("the relaxed oneOf still accepts data matching exactly ONE original branch", () => {
-    // The GitHub-shaped case B2 named: a oneOf of [Simple User (required
-    // fields), Empty Object]. Under raw oneOf, {} matches only the Empty Object
-    // branch. Stripping Simple User's required fields would make {} match BOTH
-    // branches and oneOf reject valid data; anyOf keeps it accepted. This is the
-    // regression that proves relaxation does not break the common valid case.
+    // GitHub's oneOf [Simple User (required fields), Empty Object]: {} matches only Empty Object
+    // under raw oneOf; with required stripped it matches BOTH and oneOf rejects valid data.
     const spec = {
       paths: {
         "/repos/{owner}/{repo}/thing": {
@@ -222,7 +307,6 @@ describe("toJsonSchema", () => {
       },
     };
     const v = new OpenApiValidator(spec as never);
-    // {} matched exactly the Empty Object branch originally; must still pass.
     expect(
       v.validateRequest({
         method: "GET",
@@ -232,7 +316,6 @@ describe("toJsonSchema", () => {
         responseBody: {},
       }),
     ).toEqual([]);
-    // A well-formed Simple User (matched exactly branch 1 originally) also passes.
     expect(
       v.validateRequest({
         method: "GET",
@@ -246,25 +329,30 @@ describe("toJsonSchema", () => {
 });
 
 describe("undocumented-route exemption", () => {
-  test("the declared LFS methods are exempt from unknown-route", () => {
-    expect(
-      validateExchange(req({ method: "PUT", pathname: "/repos/o/r/lfs", status: 202 })),
-    ).toEqual([]);
-    expect(
-      validateExchange(req({ method: "DELETE", pathname: "/repos/o/r/lfs", status: 204 })),
-    ).toEqual([]);
-  });
-
-  test("an unlisted method on the same path is still an unknown route", () => {
-    const violations = validateExchange(
+  test.each<[label: string, request: LoggedRequest, kinds: string[]]>([
+    [
+      "the declared LFS PUT is exempt",
+      req({ method: "PUT", pathname: "/repos/o/r/lfs", status: 202 }),
+      [],
+    ],
+    [
+      "the declared LFS DELETE is exempt",
+      req({ method: "DELETE", pathname: "/repos/o/r/lfs", status: 204 }),
+      [],
+    ],
+    [
+      "an unlisted method on the same path is still an unknown route",
       req({ method: "GET", pathname: "/repos/o/r/lfs", status: 200, responseBody: {} }),
-    );
-    expect(violations.some((v) => v.includes("unknown-route"))).toBe(true);
-  });
-
-  test("a near-miss path is still an unknown route", () => {
-    const violations = validateExchange(req({ method: "PUT", pathname: "/repos/o/r/lsf" }));
-    expect(violations.some((v) => v.includes("unknown-route"))).toBe(true);
+      ["unknown-route"],
+    ],
+    [
+      "a near-miss path is still an unknown route",
+      req({ method: "PUT", pathname: "/repos/o/r/lsf" }),
+      ["unknown-route"],
+    ],
+  ])("%s", (_label, request, kinds) => {
+    const violations = validateExchange(request);
+    expect(violations.map((v) => v.match(/\[([a-z-]+)\]/)?.[1])).toEqual(kinds);
   });
 
   test("excludeUndocumented removes declared paths and throws on a stale entry", () => {
@@ -273,32 +361,24 @@ describe("undocumented-route exemption", () => {
       /fix or delete that gap file/,
     );
   });
-
-  test("USED_PATHS carries no undocumented path (empty set included)", () => {
-    for (const path of UNDOCUMENTED_PATHS) {
-      expect(USED_PATHS).not.toContain(path);
-    }
-  });
 });
 
-describe("pathMatches greedy contents param", () => {
+describe("pathMatches greedy trailing params", () => {
   const contents = "/repos/{owner}/{repo}/contents/{path}";
+  const gitRef = "/repos/{owner}/{repo}/git/ref/{ref}";
+  const labelName = "/repos/{owner}/{repo}/labels/{name}";
 
-  test("{path} absorbs a multi-segment file path", () => {
-    expect(pathMatches(contents, "/repos/o/r/contents/.github/settings.yml")).toBe(true);
-    expect(pathMatches(contents, "/repos/o/r/contents/README.md")).toBe(true);
-  });
-
-  test("{path} requires at least one trailing segment", () => {
-    expect(pathMatches(contents, "/repos/o/r/contents")).toBe(false);
-  });
-
-  test("a non-contents template still matches one segment per param", () => {
-    expect(pathMatches("/repos/{owner}/{repo}/labels/{name}", "/repos/o/r/labels/bug")).toBe(true);
-    // A stray extra segment must NOT match a single-segment param.
-    expect(pathMatches("/repos/{owner}/{repo}/labels/{name}", "/repos/o/r/labels/bug/extra")).toBe(
-      false,
-    );
+  test.each<[template: string, pathname: string, matches: boolean]>([
+    [contents, "/repos/o/r/contents/.github/settings.yml", true],
+    [contents, "/repos/o/r/contents/README.md", true],
+    [contents, "/repos/o/r/contents", false],
+    [gitRef, "/repos/o/r/git/ref/heads/main", true],
+    [gitRef, "/repos/o/r/git/ref/heads/release/1.x", true],
+    [gitRef, "/repos/o/r/git/ref", false],
+    [labelName, "/repos/o/r/labels/bug", true],
+    [labelName, "/repos/o/r/labels/bug/extra", false],
+  ])("%s against %s -> %p", (template, pathname, matches) => {
+    expect(pathMatches(template, pathname)).toBe(matches);
   });
 });
 
@@ -306,8 +386,7 @@ describe("OpenApiValidator against the fetched spec", () => {
   const v = sharedValidator();
 
   test("the fetched spec loads and shares one instance", () => {
-    expect(v).toBeInstanceOf(OpenApiValidator);
-    expect(sharedValidator()).toBe(v); // process-wide singleton
+    expect(sharedValidator()).toBe(v);
   });
 
   test("a real repository GET with a plausible body passes", () => {
@@ -326,52 +405,19 @@ describe("OpenApiValidator against the fetched spec", () => {
         },
       }),
     );
-    // The full repo schema has many required fields; assert the PATH matched
-    // (no unknown-route violation), which is the routing contract under test.
-    expect(violations.filter((x) => x.kind === "unknown-route")).toEqual([]);
+    expect(violations).toEqual([]);
   });
 
   test("every declared endpoint's pageSize matches the spec's documented per_page cap", () => {
-    // The per_page maximum is NOT machine-readable: the parameter schema
-    // carries only type and default, and the cap lives in the description
-    // prose. GitHub CLAMPS an oversized per_page rather than honoring it,
-    // and the page loop terminates on a short page - so a list endpoint
-    // with an undeclared sub-100 cap silently truncates after page one.
-    // This sweep parses the cap out of each declared endpoint's per_page
-    // description and pins EndpointDecl.pageSize to it, so a new section
-    // on a capped endpoint (the variables family is capped at 30) cannot
-    // ship the truncation bug.
-    const spec = JSON.parse(
-      readFileSync(new URL("./github-openapi.trimmed.json", import.meta.url), "utf8"),
-    ) as {
-      paths?: Record<
-        string,
-        Record<string, { parameters?: unknown[] }> & { parameters?: unknown[] }
-      >;
-    };
-    // The trimmed spec is fetched fully dereferenced (trim-openapi.ts
-    // rejects any surviving $ref), so parameters are inline objects.
-    const asParam = (param: unknown): { name?: string; description?: string } =>
-      param as { name?: string; description?: string };
+    // GitHub CLAMPS an oversized per_page and the page loop stops on a short page, so an undeclared
+    // sub-100 cap silently truncates after page one (the variables family is capped at 30).
+    const spec = loadSpec() as DescriptorParameters;
     let cappedEndpoints = 0;
     for (const [key, endpoint] of Object.entries(allEndpoints())) {
-      const path = endpointPath(endpoint.route);
-      const method = endpointMethod(endpoint.route).toLowerCase();
-      const pathItem = spec.paths?.[path];
-      const operation = pathItem?.[method];
-      if (!operation) {
-        // Only the spec-undocumented supplemental routes miss here (LFS,
-        // the documentedInSpec: false gap); the other supplemental routes
-        // ARE in the trimmed spec and get checked below.
+      const cap = documentedPerPageCap(spec, endpoint);
+      if (cap === undefined) {
         continue;
       }
-      const parameters = [...(operation.parameters ?? []), ...(pathItem?.parameters ?? [])];
-      const perPage = parameters.map(asParam).find((p) => p.name === "per_page");
-      if (perPage === undefined) {
-        continue; // not a paginated endpoint
-      }
-      const capMatch = (perPage.description ?? "").match(/max(?:imum)?(?: of)? (\d+)/i);
-      const cap = capMatch ? Number(capMatch[1]) : 100;
       const expected = Math.min(cap, 100);
       if (expected < 100) {
         cappedEndpoints++;
@@ -386,25 +432,22 @@ describe("OpenApiValidator against the fetched spec", () => {
     expect(cappedEndpoints).toBeGreaterThan(0);
   });
 
-  test("a path the spec does not document is an unknown-route violation", () => {
-    const violations = v.validateRequest(
+  test.each<[label: string, request: LoggedRequest]>([
+    [
+      "a path the spec does not document",
       req({
         method: "GET",
         pathname: "/repos/e2e-owner/e2e-repo/not-a-real-endpoint",
         status: 200,
       }),
-    );
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.kind).toBe("unknown-route");
-  });
-
-  test("a method the spec does not document on a known path is a violation", () => {
-    // DELETE /repos/{owner}/{repo}/labels is not a documented operation.
-    const violations = v.validateRequest(
+    ],
+    [
+      // DELETE /repos/{owner}/{repo}/labels is not a documented operation.
+      "a method the spec does not document on a known path",
       req({ method: "DELETE", pathname: "/repos/e2e-owner/e2e-repo/labels", status: 204 }),
-    );
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.kind).toBe("unknown-route");
+    ],
+  ])("%s is one unknown-route violation", (_label, request) => {
+    expect(v.validateRequest(request).map((x) => x.kind)).toEqual(["unknown-route"]);
   });
 
   test("a valid label create body passes request-body validation", () => {
@@ -428,282 +471,167 @@ describe("OpenApiValidator against the fetched spec", () => {
     expect(violations).toEqual([]);
   });
 
-  test("a body with a wrong-typed field is a request-body violation", () => {
-    // color must be a string per the spec; a number is a real shape drift the
-    // validator still catches (unlike a merely-absent required field).
-    const violations = v.validateRequest(
-      req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
-        status: 201,
-        body: { name: "bug", color: 123 },
-      }),
-    );
-    expect(violations.some((x) => x.kind === "request-body")).toBe(true);
-  });
+  const labelCreate = { method: "POST", pathname: "/repos/e2e-owner/e2e-repo/labels" } as const;
+  const labelDelete = {
+    method: "DELETE",
+    pathname: "/repos/e2e-owner/e2e-repo/labels/bug",
+  } as const;
+  const environment = { pathname: "/repos/e2e-owner/e2e-repo/environments/production" } as const;
 
-  test("an off-schema body the mock REJECTED as requestOffSpec skips only the body check", () => {
-    // Settings pass through verbatim, so a user typo the request schema
-    // forbids reaching the API and being 422'd is modeled behavior (the
-    // rulesets-invalid-rule-type scenario); the handler tags that rejection.
-    const violations = v.validateRequest(
+  // Request bodies keep `required` (presence enforced) and are checked on every status the tag does
+  // not exempt.
+  test.each<[label: string, request: LoggedRequest, expected: RegExp[]]>([
+    [
+      "a body with a wrong-typed field is a request-body violation",
+      req({ ...labelCreate, status: 201, body: { name: "bug", color: 123 } }),
+      [/^request-body:/],
+    ],
+    [
+      // Settings pass through verbatim, so a user typo the request schema forbids reaching the API
+      // and being 422'd is modeled behavior (the rulesets-invalid-rule-type scenario).
+      "an off-schema body the mock REJECTED as requestOffSpec skips only the body check",
       req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
+        ...labelCreate,
         status: 422,
         body: { name: "bug", color: 123 },
         responseBody: { message: "Validation Failed" },
         requestOffSpec: true,
       }),
-    );
-    expect(violations.some((x) => x.kind === "request-body")).toBe(false);
-  });
-
-  test("an off-schema body on an UNTAGGED 4xx is still a request-body violation", () => {
-    // The exemption is the handler's explicit tag, never the status: a plain
-    // 4xx with a drifted body stays a harness bug the validator reports.
-    const violations = v.validateRequest(
+      [],
+    ],
+    [
+      "an off-schema body on an UNTAGGED 4xx is still a request-body violation",
       req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
+        ...labelCreate,
         status: 422,
         body: { name: "bug", color: 123 },
         responseBody: { message: "Validation Failed" },
       }),
-    );
-    expect(violations.some((x) => x.kind === "request-body")).toBe(true);
-  });
-
-  test("the tag exempts only the schema check; a missing required body still violates", () => {
-    // requestOffSpec asserts the BODY is deliberately off-schema, which
-    // presumes a body exists; omitting a required body altogether is a
-    // harness bug the presence check must keep reporting.
-    const violations = v.validateRequest(
+      [/^request-body:/],
+    ],
+    [
+      // requestOffSpec asserts the BODY is deliberately off-schema, which presumes a body exists.
+      "the tag exempts only the schema check; a missing required body still violates",
       req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
+        ...labelCreate,
         status: 422,
         responseBody: { message: "Validation Failed" },
         requestOffSpec: true,
       }),
-    );
-    expect(violations.some((x) => x.kind === "request-body" && x.detail.includes("required"))).toBe(
-      true,
-    );
+      [/^request-body: .*required/],
+    ],
+    [
+      "a request body missing a required field IS a violation (presence enforced)",
+      req({ ...labelCreate, status: 201, body: { color: "d73a4a" } }), // no name
+      [/^request-body:/],
+    ],
+    [
+      "a PRIMITIVE request body where an object is documented IS a violation",
+      req({ ...labelCreate, status: 201, body: "just a string" }),
+      [/^request-body:/],
+    ],
+    [
+      "a required request body sent as none IS a violation",
+      req({ ...labelCreate, status: 201 }),
+      [/^request-body: .*required/],
+    ],
+    [
+      "a JSON body sent to an op that documents NO request body IS a violation",
+      req({ ...labelDelete, status: 204, body: { unexpected: true } }),
+      [/^request-body: .*no request body/],
+    ],
+  ])("%s", (_label, request, expected) => {
+    expectFindings(v.validateRequest(request).map(line), expected);
   });
 
-  test("a request body missing a required field IS a violation (presence enforced)", () => {
-    // The labels-create requestBody requires `name`; a body without it is a
-    // real mock/client bug the request-body variant catches.
-    const violations = v.validateRequest(
+  // Response bodies drop `required` (presence relaxed); the spec documents its success statuses
+  // and omits most error statuses, so only an undocumented 2xx/3xx is drift.
+  test.each<[label: string, request: LoggedRequest, expected: RegExp[]]>([
+    [
+      "a body on a documented no-content (204) success response IS a violation",
+      req({ ...labelDelete, status: 204, responseBody: { message: "deleted" } }),
+      [/^response-body: .*no response content/],
+    ],
+    [
+      "a null body on a 204 is fine (the correct empty response)",
+      req({ ...labelDelete, status: 204, responseBody: null }),
+      [],
+    ],
+    [
+      "a RESPONSE body merely missing a documented field is NOT a violation (presence relaxed)",
       req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
-        status: 201,
-        body: { color: "d73a4a" }, // no name
-      }),
-    );
-    expect(violations.some((x) => x.kind === "request-body")).toBe(true);
-  });
-
-  test("a PRIMITIVE request body where an object is documented IS a violation", () => {
-    // labels-create documents an object body; a bare string must not be waved
-    // through (the fail-open the object-only guard used to allow).
-    const violations = v.validateRequest(
-      req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
-        status: 201,
-        body: "just a string",
-      }),
-    );
-    expect(violations.some((x) => x.kind === "request-body")).toBe(true);
-  });
-
-  test("a required request body sent as none IS a violation", () => {
-    // labels-create marks requestBody.required true; omitting it entirely is a
-    // contract break, distinct from sending an incomplete object.
-    const violations = v.validateRequest(
-      req({ method: "POST", pathname: "/repos/e2e-owner/e2e-repo/labels", status: 201 }),
-    );
-    expect(violations.some((x) => x.kind === "request-body" && x.detail.includes("required"))).toBe(
-      true,
-    );
-  });
-
-  test("a JSON body sent to an op that documents NO request body IS a violation", () => {
-    // DELETE label documents no requestBody; a JSON value there is not accepted
-    // by GitHub, so it must not fail open.
-    const violations = v.validateRequest(
-      req({
-        method: "DELETE",
-        pathname: "/repos/e2e-owner/e2e-repo/labels/bug",
-        status: 204,
-        body: { unexpected: true },
-      }),
-    );
-    expect(
-      violations.some((x) => x.kind === "request-body" && x.detail.includes("no request body")),
-    ).toBe(true);
-  });
-
-  test("a body on a documented no-content (204) success response IS a violation", () => {
-    // DELETE label documents a 204 with no content; a non-null body there means
-    // the mock returns something GitHub does not.
-    const violations = v.validateRequest(
-      req({
-        method: "DELETE",
-        pathname: "/repos/e2e-owner/e2e-repo/labels/bug",
-        status: 204,
-        responseBody: { message: "deleted" },
-      }),
-    );
-    expect(
-      violations.some(
-        (x) => x.kind === "response-body" && x.detail.includes("no response content"),
-      ),
-    ).toBe(true);
-  });
-
-  test("a null body on a 204 is fine (the correct empty response)", () => {
-    const violations = v.validateRequest(
-      req({
-        method: "DELETE",
-        pathname: "/repos/e2e-owner/e2e-repo/labels/bug",
-        status: 204,
-        responseBody: null,
-      }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a RESPONSE body merely missing a documented field is NOT a violation (presence relaxed)", () => {
-    // The mock may serve only the subset of response fields the action reads;
-    // presence is relaxed for responses, only the shape of what is sent checked.
-    const violations = v.validateRequest(
-      req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
+        ...labelCreate,
         status: 201,
         body: { name: "bug" },
         responseBody: { name: "bug", color: "d73a4a" },
       }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("an undocumented 2xx status IS a response-body violation", () => {
-    // GitHub documents its success statuses. PUT environments returns 200 even
-    // on create (spec lists 200/422), so a 201 here means the EndpointDecl or
-    // mock serves a status GitHub does not - a real bug the validator catches.
-    const violations = v.validateRequest(
+      [],
+    ],
+    [
+      // PUT environments answers 200 even on create (the spec lists 200/422), so a 201 is real drift.
+      "an undocumented 2xx status IS a response-body violation",
       req({
+        ...environment,
         method: "PUT",
-        pathname: "/repos/e2e-owner/e2e-repo/environments/production",
         status: 201,
         body: { wait_timer: 5 },
         responseBody: { id: 1, name: "production" },
       }),
-    );
-    expect(violations.some((x) => x.kind === "response-body" && x.detail.includes("201"))).toBe(
-      true,
-    );
-  });
-
-  test("an undocumented 2xx status with NO body is still a violation", () => {
-    // Status validation must not hide behind body presence.
-    const violations = v.validateRequest(
-      req({
-        method: "PUT",
-        pathname: "/repos/e2e-owner/e2e-repo/environments/production",
-        status: 201,
-      }),
-    );
-    expect(violations.some((x) => x.kind === "response-body" && x.detail.includes("201"))).toBe(
-      true,
-    );
-  });
-
-  test("an undocumented status >= 400 is accepted silently (spec omits most errors)", () => {
-    // GitHub's spec rarely documents 404s; the mock's absent-probe 404s and 409
-    // conflicts are realistic. A GET environments 404 (spec lists only 200) is
-    // accepted, not flagged.
-    const violations = v.validateRequest(
-      req({
-        method: "GET",
-        pathname: "/repos/e2e-owner/e2e-repo/environments/production",
-        status: 404,
-        responseBody: { message: "Not Found" },
-      }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a documented status is still validated: GET environments 200 passes", () => {
-    const violations = v.validateRequest(
-      req({
-        method: "GET",
-        pathname: "/repos/e2e-owner/e2e-repo/environments/production",
-        status: 200,
-        responseBody: { id: 1, name: "production" },
-      }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a primitive response body where an object is documented IS a violation", () => {
-    // A wrong_shape-style scalar (42) served against a JSON object endpoint is
-    // caught now that primitives are validated, not skipped.
-    const violations = v.validateRequest(
+      [/^response-body: .*201/],
+    ],
+    [
+      "an undocumented 2xx status with NO body is still a violation",
+      req({ ...environment, method: "PUT", status: 201 }),
+      [/^response-body: .*201/],
+    ],
+    [
+      // GET environments documents only 200; the mock's absent-probe 404 is realistic GitHub behavior.
+      "an undocumented status >= 400 is accepted silently (spec omits most errors)",
+      req({ ...environment, status: 404, responseBody: { message: "Not Found" } }),
+      [],
+    ],
+    [
+      "a documented status is still validated: GET environments 200 passes",
+      req({ ...environment, status: 200, responseBody: { id: 1, name: "production" } }),
+      [],
+    ],
+    [
+      "a primitive response body where an object is documented IS a violation",
       req({ method: "GET", pathname: "/repos/e2e-owner/e2e-repo", status: 200, responseBody: 42 }),
-    );
-    expect(violations.some((x) => x.kind === "response-body")).toBe(true);
+      [/^response-body:/],
+    ],
+  ])("%s", (_label, request, expected) => {
+    expectFindings(v.validateRequest(request).map(line), expected);
   });
 
-  test("an offSpec response (raw media / synthetic fault) is excluded entirely", () => {
-    // A rate-limit 403 fault: status is undocumented AND body is off-spec, but
-    // offSpec makes the validator skip status and body both.
-    const violations = v.validateRequest(
+  // The harness's own shapes are excluded entirely: the spec never documents them.
+  test.each<[label: string, request: LoggedRequest]>([
+    [
+      // A raw-media fetch: the text body is not the documented JSON array, and the tag skips it.
+      "an offSpec response (raw media / synthetic fault)",
       req({
         method: "GET",
         pathname: "/repos/e2e-owner/e2e-repo/labels",
-        status: 403,
+        status: 200,
+        responseBody: "raw text",
         offSpec: true,
       }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a non-HTTP status sentinel (0, connection drop) is excluded", () => {
-    const violations = v.validateRequest(
+    ],
+    [
+      "a non-HTTP status sentinel (0, connection drop)",
       req({ method: "GET", pathname: "/repos/e2e-owner/e2e-repo/labels", status: 0 }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a denied request (deniedBy set) is excluded from validation", () => {
-    const violations = v.validateRequest(
+    ],
+    [
+      "a denied request (deniedBy set)",
       req({
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
+        ...labelCreate,
         status: 403,
         deniedBy: "issues",
         responseBody: { message: "Resource not accessible by personal access token" },
       }),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("a mock VIOLATION 400 is excluded from validation", () => {
-    const violations = v.validateRequest(
-      req({
-        method: "GET",
-        pathname: "/user/repos",
-        status: 400,
-        responseBody: { message: "E2E MOCK VIOLATION: something broke" },
-      }),
-    );
-    expect(violations).toEqual([]);
+    ],
+  ])("%s is excluded from validation", (_label, request) => {
+    expect(v.validateRequest(request)).toEqual([]);
   });
 
   test("validateLog flattens violations across many requests", () => {
@@ -716,69 +644,90 @@ describe("OpenApiValidator against the fetched spec", () => {
   });
 });
 
-describe("the fetched trimmed spec", () => {
-  test("contains exactly the USED_PATHS paths (no more, no fewer)", () => {
-    // Read through the loaded validator (not a static JSON import) so a missing
-    // spec surfaces the actionable fetch error from load(), not a cryptic
-    // module-resolution failure.
-    const specPaths = [...sharedValidator().paths()].sort();
-    expect(specPaths).toEqual([...USED_PATHS].sort());
+describe("the descriptor slice", () => {
+  const doc = {
+    paths: {
+      "/repos/{owner}/{repo}": { get: {} },
+      "/repos/{owner}/{repo}/labels": { get: {}, post: {} },
+      "/repos/{owner}/{repo}/lfs": { put: {} },
+    },
+  };
+
+  test.each<[string, string[], string[], RegExp]>([
+    [
+      "a used path the descriptor lacks",
+      ["/repos/{owner}/{repo}", "/repos/{owner}/{repo}/topics"],
+      [],
+      /not in the @octokit\/openapi descriptor:\n {2}\/repos\/\{owner\}\/\{repo\}\/topics\n/,
+    ],
+    [
+      "an undocumented path the descriptor now documents",
+      ["/repos/{owner}/{repo}"],
+      ["/repos/{owner}/{repo}/lfs"],
+      /now documents: \/repos\/\{owner\}\/\{repo\}\/lfs\. Retire the owning gap/,
+    ],
+  ])("%s fails the load by name", (_, used, undocumented, message) => {
+    expect(() => trimDescriptor(doc, used, undocumented)).toThrow(message);
   });
 
-  test("a missing spec throws a loud, actionable fetch error naming the script", () => {
-    // The spec is a gitignored, fetched artifact: a fresh clone lacks it, and
-    // validation must fail loudly with the exact command, never skip silently.
-    expect(() => OpenApiValidator.loadFrom("/nonexistent/github-openapi.trimmed.json")).toThrow(
-      /bun \.github\/scripts\/trim-openapi\.ts/,
+  test("a $ref left in the kept slice fails the load; one on a path outside the slice is cut away with it", () => {
+    const withRef = {
+      paths: {
+        ...doc.paths,
+        "/user/repos": { get: { parameters: [{ $ref: "#/components/parameters/per-page" }] } },
+      },
+    };
+    expect(() => trimDescriptor(withRef, ["/user/repos"], [])).toThrow(
+      /still contains \$ref pointers \(e\.g\. #\/components\/parameters\/per-page\)/,
     );
+    expect(Object.keys(trimDescriptor(withRef, ["/repos/{owner}/{repo}"], []).paths)).toEqual([
+      "/repos/{owner}/{repo}",
+    ]);
   });
 });
 
 describe("validateExchange adapter", () => {
-  test("returns string errors for a wrong-shaped response", () => {
-    const errors = validateExchange(
-      { method: "GET", pathname: "/repos/e2e-owner/e2e-repo", query: "", status: 200 },
-      42, // scalar where the repo object is documented
-    );
-    expect(errors.length).toBeGreaterThan(0);
-    expect(errors[0]).toContain("[response-body]");
+  const repoGet = req({ method: "GET", pathname: "/repos/e2e-owner/e2e-repo", status: 200 });
+  const labelCreate = req({
+    method: "POST",
+    pathname: "/repos/e2e-owner/e2e-repo/labels",
+    status: 201,
   });
 
-  test("returns errors for a misspelled request field", () => {
-    // colour (British spelling) is not a documented label field, but the schema
-    // also requires `name`; sending only the misspelled field trips required.
-    const errors = validateExchange(
-      {
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
-        query: "",
-        status: 201,
-        body: { colour: "d73a4a" },
-      },
-      { id: 1 },
-    );
-    expect(errors.some((e) => e.includes("[request-body]"))).toBe(true);
-  });
-
-  test("returns no errors for a valid exchange", () => {
-    const errors = validateExchange(
-      {
-        method: "POST",
-        pathname: "/repos/e2e-owner/e2e-repo/labels",
-        query: "",
-        status: 201,
-        body: { name: "bug", color: "d73a4a" },
-      },
-      { name: "bug", color: "d73a4a" },
-    );
-    expect(errors).toEqual([]);
+  test.each<[label: string, args: Parameters<typeof validateExchange>, errors: string[]]>([
+    [
+      "returns string errors for a wrong-shaped response",
+      [repoGet, 42], // scalar where the repo object is documented
+      ["GET /repos/e2e-owner/e2e-repo [response-body]: (root) must be object"],
+    ],
+    [
+      // The schema requires `name`, so sending only the misspelled `colour` trips required.
+      "returns errors for a misspelled request field",
+      [{ ...labelCreate, body: { colour: "d73a4a" } }, { id: 1 }],
+      [
+        "POST /repos/e2e-owner/e2e-repo/labels [request-body]: (root) must have required property 'name'",
+      ],
+    ],
+    [
+      "returns no errors for a valid exchange",
+      [
+        { ...labelCreate, body: { name: "bug", color: "d73a4a" } },
+        { name: "bug", color: "d73a4a" },
+      ],
+      [],
+    ],
+    [
+      "omitting responseBody falls back to the request's own field",
+      [{ ...repoGet, responseBody: 42 }],
+      ["GET /repos/e2e-owner/e2e-repo [response-body]: (root) must be object"],
+    ],
+  ])("%s", (_label, args, errors) => {
+    expect(validateExchange(...args)).toEqual(errors);
   });
 
   test("an explicit null responseBody OVERRIDES the request's own field, not falls through", () => {
-    // A DELETE label 204 whose log carries a stale non-null responseBody, but
-    // the caller passes explicit null (the real empty body). With `??` the null
-    // would fall through to the stale object and wrongly flag a no-content
-    // violation; the sentinel makes the explicit null win, so no error.
+    // The log carries a stale non-null responseBody; with `??` the explicit null would fall through
+    // to it and wrongly flag a no-content violation.
     const errors = validateExchange(
       {
         method: "DELETE",
@@ -791,110 +740,10 @@ describe("validateExchange adapter", () => {
     );
     expect(errors).toEqual([]);
   });
-
-  test("omitting responseBody falls back to the request's own field", () => {
-    // No second argument: the request's responseBody (a scalar 42 against the
-    // repo object) is used and flagged.
-    const errors = validateExchange({
-      method: "GET",
-      pathname: "/repos/e2e-owner/e2e-repo",
-      query: "",
-      status: 200,
-      responseBody: 42,
-    });
-    expect(errors.some((e) => e.includes("[response-body]"))).toBe(true);
-  });
-
-  test("passing explicit undefined behaves like omitting (falls back)", () => {
-    // undefined is the sentinel default, so it is indistinguishable from omitted
-    // and falls back to the request's own responseBody.
-    const errors = validateExchange(
-      {
-        method: "GET",
-        pathname: "/repos/e2e-owner/e2e-repo",
-        query: "",
-        status: 200,
-        responseBody: 42,
-      },
-      undefined,
-    );
-    expect(errors.some((e) => e.includes("[response-body]"))).toBe(true);
-  });
-});
-
-describe("mock rule-type catalog lockstep", () => {
-  test("RULESET_RULE_TYPES matches the spec's rules[].type values exactly", async () => {
-    // The mock's catalog exists only to answer GitHub's real 422 for a typo'd
-    // rules[].type; the request-body validator checks accepted bodies against
-    // the SPEC's enums. If the two sets drift, either a real new rule type is
-    // falsely 422'd by the mock, or the mock accepts a type the validator then
-    // flags. Pinning them equal makes a spec refresh the single update point.
-    // Checked on BOTH operations the catalog serves (create and update).
-    const { RULESET_RULE_TYPES } = await import("../mock/support.js");
-    const { readFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const spec = JSON.parse(
-      readFileSync(join(import.meta.dir, "github-openapi.trimmed.json"), "utf8"),
-    );
-    const operations = [
-      spec.paths["/repos/{owner}/{repo}/rulesets"].post,
-      spec.paths["/repos/{owner}/{repo}/rulesets/{ruleset_id}"].put,
-    ];
-    for (const operation of operations) {
-      const rules = operation.requestBody.content["application/json"].schema.properties.rules;
-      // Each rule variant sits directly under items.oneOf/anyOf with its type
-      // pinned by a single-value enum (or const). Only those TOP-LEVEL variants
-      // count: rule parameters nest their own `type` enums (actor kinds and the
-      // like) that a deep walk would wrongly collect.
-      const variants = (rules.items.oneOf ?? rules.items.anyOf ?? []) as Array<
-        Record<string, unknown>
-      >;
-      const specTypes = new Set<string>();
-      for (const variant of variants) {
-        const type = (variant.properties as Record<string, unknown> | undefined)?.type as
-          | { enum?: unknown[]; const?: unknown }
-          | undefined;
-        for (const value of type?.enum ?? (type?.const !== undefined ? [type.const] : [])) {
-          if (typeof value === "string") {
-            specTypes.add(value);
-          }
-        }
-      }
-      expect(specTypes.size).toBeGreaterThan(0);
-      expect([...RULESET_RULE_TYPES].sort()).toEqual([...specTypes].sort());
-    }
-  });
-});
-
-describe("invitation role vocabulary lockstep", () => {
-  test("INVITATION_ROLES matches the spec's repository-invitation permissions enum exactly", async () => {
-    // The collaborators handler gates PATCH-vs-note on this set and the mock
-    // clamps stored invitation permissions into it, so a spec refresh that
-    // widens (or narrows) the enum must land here too. Checked on BOTH sides
-    // of the vocabulary: the GET's response enum (what a pending invitation
-    // can report) and the PATCH's request enum (what an update may send).
-    const { INVITATION_ROLES } = await import("../../../src/sections/shared/roles.js");
-    const { readFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const spec = JSON.parse(
-      readFileSync(join(import.meta.dir, "github-openapi.trimmed.json"), "utf8"),
-    );
-    const getEnum = spec.paths["/repos/{owner}/{repo}/invitations"].get.responses["200"].content[
-      "application/json"
-    ].schema.items.properties.permissions.enum as string[];
-    const patchEnum = spec.paths["/repos/{owner}/{repo}/invitations/{invitation_id}"].patch
-      .requestBody.content["application/json"].schema.properties.permissions.enum as string[];
-    for (const specEnum of [getEnum, patchEnum]) {
-      expect(specEnum.length).toBeGreaterThan(0);
-      expect([...INVITATION_ROLES].sort()).toEqual([...specEnum].sort());
-    }
-  });
 });
 
 describe("the hand-written /graphql branch", () => {
-  // An empty spec plus an injected known-name set: the branch never consults
-  // OpenAPI paths, and the injection makes the known-name check testable
-  // while no section declares operations yet.
+  // An empty spec plus an injected known-name set: the branch never consults OpenAPI paths.
   const validator = new OpenApiValidator({ paths: {} } as never, new Set(["RepoToggles"]));
 
   const goodBody = {
@@ -913,76 +762,62 @@ describe("the hand-written /graphql branch", () => {
       ...overrides,
     });
 
-  test("a well-formed exchange passes", () => {
-    expect(validator.validateRequest(exchange({}))).toEqual([]);
-  });
-
-  test("a data:null + typed errors response passes", () => {
-    expect(
-      validator.validateRequest(
-        exchange({
-          responseBody: { data: null, errors: [{ type: "NOT_FOUND", message: "gone" }] },
-        }),
-      ),
-    ).toEqual([]);
-  });
-
-  test("a non-POST method is an unknown-route finding", () => {
-    const found = validator.validateRequest(exchange({ method: "GET" }));
-    expect(found.map((f) => f.kind)).toContain("unknown-route");
-  });
-
-  test("missing query/operationName/variables are request-body findings", () => {
-    const found = validator.validateRequest(exchange({ body: { operationName: 7 } }));
-    const details = found.map((f) => `${f.kind}: ${f.detail}`).join("\n");
-    expect(details).toContain("request-body: the request body must carry a string `query`");
-    expect(details).toContain("request-body: the request body must carry a string `operationName`");
-    expect(details).toContain("request-body: the request body must carry a `variables` object");
-  });
-
-  test("an undeclared operationName is a request-body finding", () => {
-    const found = validator.validateRequest(
-      exchange({ body: { ...goodBody, operationName: "Rogue" } }),
-    );
-    expect(found.map((f) => f.detail).join("\n")).toContain(
-      'operationName "Rogue" names no declared GraphQL operation',
-    );
-  });
-
-  test("a non-200 status is a response-body finding", () => {
-    const found = validator.validateRequest(exchange({ status: 502, responseBody: null }));
-    expect(found.map((f) => f.detail).join("\n")).toContain("GraphQL responses are HTTP 200");
-  });
-
-  test("a data value that is neither object nor null is a finding", () => {
-    const found = validator.validateRequest(exchange({ responseBody: { data: 42 } }));
-    expect(found.map((f) => f.detail).join("\n")).toContain(
-      "the response `data` must be an object or null",
-    );
-  });
-
-  test("an unknown errors[].type and a missing message are findings", () => {
-    const found = validator.validateRequest(
-      exchange({
-        responseBody: { data: null, errors: [{ type: "SERVICE_UNAVAILABLE" }] },
-      }),
-    );
-    const details = found.map((f) => f.detail).join("\n");
-    expect(details).toContain(
-      'errors[].type "SERVICE_UNAVAILABLE" is not a known GraphQL error type',
-    );
-    expect(details).toContain("every errors[] entry must carry a string message");
-  });
-
-  test("an empty errors array is a finding (present means non-empty)", () => {
-    const found = validator.validateRequest(exchange({ responseBody: { data: null, errors: [] } }));
-    expect(found.map((f) => f.detail).join("\n")).toContain("must be a non-empty array");
-  });
-
-  test("denied and off-spec exchanges are excluded like every other route", () => {
-    expect(
-      validator.validateRequest(exchange({ deniedBy: "administration", responseBody: undefined })),
-    ).toEqual([]);
-    expect(validator.validateRequest(exchange({ offSpec: true }))).toEqual([]);
+  test.each<[label: string, overrides: Partial<LoggedRequest>, expected: RegExp[]]>([
+    ["a well-formed exchange passes", {}, []],
+    [
+      "a data:null + typed errors response passes",
+      { responseBody: { data: null, errors: [{ type: "NOT_FOUND", message: "gone" }] } },
+      [],
+    ],
+    ["a non-POST method is an unknown-route finding", { method: "GET" }, [/^unknown-route:/]],
+    [
+      "missing query/operationName/variables are request-body findings",
+      { body: { operationName: 7 } },
+      [
+        /^request-body: the request body must carry a string `query`/,
+        /^request-body: the request body must carry a string `operationName`/,
+        /^request-body: the request body must carry a `variables` object/,
+      ],
+    ],
+    [
+      "an undeclared operationName is a request-body finding",
+      { body: { ...goodBody, operationName: "Rogue" } },
+      [/operationName "Rogue" names no declared GraphQL operation/],
+    ],
+    [
+      "a non-200 status is a response-body finding",
+      { status: 502, responseBody: null },
+      [/GraphQL responses are HTTP 200/],
+    ],
+    [
+      "a data value that is neither object nor null is a finding",
+      { responseBody: { data: 42 } },
+      [/the response `data` must be an object or null/],
+    ],
+    [
+      "an unknown errors[].type and a missing message are findings",
+      { responseBody: { data: null, errors: [{ type: "SERVICE_UNAVAILABLE" }] } },
+      [
+        /errors\[\]\.type "SERVICE_UNAVAILABLE" is not a known GraphQL error type/,
+        /every errors\[\] entry must carry a string message/,
+      ],
+    ],
+    [
+      "an empty errors array is a finding (present means non-empty)",
+      { responseBody: { data: null, errors: [] } },
+      [/must be a non-empty array/],
+    ],
+    [
+      "a denied exchange is excluded like every other route",
+      { deniedBy: "administration", responseBody: undefined },
+      [],
+    ],
+    [
+      "an off-spec exchange is excluded like every other route",
+      { offSpec: true, responseBody: { data: 42 } },
+      [],
+    ],
+  ])("%s", (_label, overrides, expected) => {
+    expectFindings(validator.validateRequest(exchange(overrides)).map(line), expected);
   });
 });

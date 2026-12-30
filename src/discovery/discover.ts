@@ -5,57 +5,52 @@
  */
 
 import type { components } from "@octokit/openapi-types";
-import { type GithubClient, isPermissionError, RERUN_ADVICE } from "../github/api.js";
-import { paginate } from "../github/paginate.js";
+import { err, ok, ResultAsync } from "neverthrow";
+import type { GitHubClient } from "../github/api.js";
+import { classifyApiError } from "../github/api-error.js";
+import { classifyVisibility } from "../github/repo-visibility.js";
+import { isPrivate, markPrivate, type Private } from "../private.js";
+import { revealPrivate } from "../private-open.js";
+import type { ProblemOf } from "../problem.js";
+import { countNoun } from "../text.js";
+import { type ExcludePattern, excludeMatches } from "./exclude-pattern.js";
 
 type DiscoveredRepo = Pick<
   components["schemas"]["repository"],
   "full_name" | "archived" | "fork" | "topics" | "visibility" | "private"
 >;
 
-/** One discovered repository: its slug plus the visibility the listing reported. */
 export interface DiscoveredRepoRef {
   slug: string;
   visibility: "public" | "private" | "internal";
 }
 
 /**
- * Narrow the listing's visibility for the REDACTION decision, failing closed.
- * `visibility` is a plain string in the API schema and optional on GHES; the
- * always-present `private` flag is the authority. A repo is treated as private
- * whenever `private === true` (even if a stale/forged `visibility` says
- * "public"), and when BOTH fields are missing (an unknown repo is hidden, never
- * exposed). Only `private === false` (or a trustworthy non-public visibility)
- * yields a non-private classification. `internal` survives when `visibility`
- * names it and `private` does not contradict it.
+ * A repository a filter dropped: only ever named in the skip notice, so a
+ * non-public one carries its slug sealed (opened under `private-repos: show`).
  */
-function normalizeVisibility(repo: DiscoveredRepo): DiscoveredRepoRef["visibility"] {
-  // private === true always wins: it is the field the API guarantees, and a
-  // repo the token can see as private must never be classed public.
-  if (repo.private === true) {
-    return "internal" === repo.visibility ? "internal" : "private";
-  }
-  const visibility = repo.visibility;
-  if (visibility === "public" || visibility === "private" || visibility === "internal") {
-    return visibility;
-  }
-  // visibility absent: trust an explicit private === false, else fail closed.
-  return repo.private === false ? "public" : "private";
+export type FilteredRepoRef =
+  | { slug: string; visibility: "public" }
+  | { slug: Private<string>; visibility: "private" | "internal" };
+
+function sealFiltered(ref: DiscoveredRepoRef): FilteredRepoRef {
+  return ref.visibility === "public"
+    ? { slug: ref.slug, visibility: "public" }
+    : { slug: markPrivate(ref.slug), visibility: ref.visibility };
 }
 
-/** Allowed values per discovery-filter input; the single source the input validation and types derive from. */
+/** Discovery never re-probes, so a repository the listing proves neither public nor private is hidden, never exposed. */
+function normalizeVisibility(repo: DiscoveredRepo): DiscoveredRepoRef["visibility"] {
+  const visibility = classifyVisibility(repo);
+  return visibility === "unknown" ? "private" : visibility;
+}
+
+// Allowed values per discovery-filter input; the single source the input validation and types derive from.
+
 export const VISIBILITY_FILTERS = ["all", "public", "private", "internal"] as const;
 export const ARCHIVED_FILTERS = ["skip", "include", "only"] as const;
 export const FORKS_FILTERS = ["include", "exclude", "only"] as const;
 export const AFFILIATIONS = ["owner", "collaborator", "organization_member"] as const;
-
-/**
- * The filter reason tag for a repo skipped because it is archived. Shared by
- * the discovery rule that emits it and formatSkipNotice, which special-cases
- * it for the unarchive-to-manage prose - a literal in one place and not the
- * other would silently drop that guidance.
- */
-const ARCHIVED_REASON = "archived";
 
 /** Filters applied to repos: "*" discovery only, never to explicit targets. */
 export interface DiscoveryFilters {
@@ -64,7 +59,7 @@ export interface DiscoveryFilters {
   forks: (typeof FORKS_FILTERS)[number];
   affiliation: string[];
   topics: string[];
-  exclude: string[];
+  exclude: ExcludePattern[];
 }
 
 export const DEFAULT_DISCOVERY_FILTERS: DiscoveryFilters = {
@@ -76,33 +71,39 @@ export const DEFAULT_DISCOVERY_FILTERS: DiscoveryFilters = {
   exclude: [],
 };
 
-/** Compile a "*"-only wildcard into an anchored, case-insensitive RegExp. */
-function compileExcludePattern(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`, "i");
-}
-
 /**
- * True when the pattern excludes this owner/name slug. A pattern containing
- * "/" matches the full slug; otherwise it matches the name alone (same
- * split as the repos-dir <name>.yml vs <owner>/<name>.yml layout).
+ * The repositories one filter dropped. `reason` quotes the operator's filter; `sealedReason` is its form for a run that
+ * hides private repositories, set only where the quoted text could name one: an exclude pattern, told by its 1-based
+ * position in the `exclude` list. A pattern names a repository it skipped, or one a negated pattern kept.
  */
-export function excludeMatches(pattern: string, slug: string): boolean {
-  const candidate = pattern.includes("/") ? slug : (slug.split("/")[1] ?? slug);
-  return compileExcludePattern(pattern).test(candidate);
+export interface SkipGroup {
+  reason: string;
+  sealedReason?: string;
+  repos: FilteredRepoRef[];
 }
 
 export interface DiscoveryResult {
   repos: DiscoveredRepoRef[];
-  /** Repositories dropped by a filter, grouped by the first reason that hit. */
-  filtered: Array<{ reason: string; repos: DiscoveredRepoRef[] }>;
+  filtered: SkipGroup[];
 }
 
-/** Discover the repositories the token's user can see, applying the filters. */
-export async function discoverRepos(
-  api: GithubClient,
+/** One filter's verdict on one repository: null keeps it. */
+type SkipReason = Pick<SkipGroup, "reason" | "sealedReason"> | null;
+
+/** A verdict whose reason quotes no repository name, so it needs no sealed form. */
+const skippedBy = (reason: string): SkipReason => ({ reason });
+
+/** Shared by the rule that emits it and formatSkipNotice, which special-cases it for the unarchive-to-manage prose; a literal in one place and not the other would silently drop that guidance. */
+const ARCHIVED_REASON = "archived";
+
+export type DiscoveryProblem = ProblemOf<
+  "discovery-request-failed" | "discovery-transport-failed" | "discovery-response-not-a-list"
+>;
+
+export function discoverRepos(
+  api: GitHubClient,
   filters: DiscoveryFilters,
-): Promise<DiscoveryResult | { error: string }> {
+): ResultAsync<DiscoveryResult, DiscoveryProblem> {
   const params = [`affiliation=${filters.affiliation.join(",")}`];
   if (filters.visibility === "public" || filters.visibility === "private") {
     // The API's visibility param has no "internal" value; that case (and the
@@ -110,66 +111,76 @@ export async function discoverRepos(
     params.push(`visibility=${filters.visibility}`);
   }
   const path = `/user/repos?${params.join("&")}`;
-  const wrap = (message: string, advice: string): { error: string } => ({
-    error: `cannot discover repositories for repos: "*": ${message}. ${advice}`,
-  });
-  let page: Awaited<ReturnType<typeof paginate>>;
-  try {
-    page = await paginate(api, path);
-  } catch (error) {
-    // Network-level failure: tryRequest throws once the retries are spent.
-    return wrap(error instanceof Error ? error.message : String(error), RERUN_ADVICE);
-  }
-  if ("error" in page) {
-    const cause = `GET ${path} failed: ${page.error.status} ${page.error.message}`;
-    // The PAT advice fits genuine denials only. A rate-limit 403 is NOT a
-    // permission problem (isPermissionError excludes it), so it must fall
-    // through to RERUN_ADVICE instead of telling the operator to swap tokens
-    // and abandon "*" discovery for nothing. 401 is an invalid/expired token,
-    // which the same PAT advice covers.
-    if (isPermissionError(page.error) || page.error.status === 401) {
-      return wrap(
-        cause,
-        `Discovery needs a user PAT; the workflow GITHUB_TOKEN and GitHub App installation tokens cannot enumerate a user's repositories. List the target repositories explicitly in the "repos" input`,
-      );
+  // A client that throws breaks the GitHubClient contract; its message is folded like the `failed` line it owed.
+  return ResultAsync.fromPromise(
+    // A page that is not a list ends the walk there, so that diagnosis stands ahead of a later page's answer.
+    api.tryList(path, { until: (page) => !Array.isArray(page) }),
+    (error): DiscoveryProblem => ({
+      code: "discovery-transport-failed",
+      reason: error instanceof Error ? error.message : String(error),
+    }),
+  ).andThen((answer) => {
+    if ("failed" in answer) {
+      return err<DiscoveryResult, DiscoveryProblem>({
+        code: "discovery-transport-failed",
+        reason: answer.failed,
+      });
     }
-    return wrap(cause, RERUN_ADVICE);
-  }
-  if ("malformed" in page) {
-    return wrap(
-      `GET ${path} returned a JSON value that is not a list, so the response cannot be paginated`,
-      RERUN_ADVICE,
-    );
-  }
-  const repos = page.items as DiscoveredRepo[];
-  // One rule per filter, in reporting-attribution order; the first reason
-  // returned is the one a skipped repo is grouped under.
-  const rules: Array<(repo: DiscoveredRepo) => string | null> = [
+    if ("error" in answer) {
+      // A rate-limit 403 is NOT a permission problem (classifyApiError keeps the kinds apart), so it never reads as denied
+      // and never tells the operator to swap tokens; 401 (an invalid or expired token) does.
+      return err<DiscoveryResult, DiscoveryProblem>({
+        code: "discovery-request-failed",
+        path,
+        status: answer.error.status,
+        message: answer.error.message,
+        denied: classifyApiError(answer.error) === "permission" || answer.error.status === 401,
+      });
+    }
+    const repos: DiscoveredRepo[] = [];
+    for (const page of answer.data) {
+      if (!Array.isArray(page)) {
+        return err<DiscoveryResult, DiscoveryProblem>({
+          code: "discovery-response-not-a-list",
+          path,
+        });
+      }
+      repos.push(...(page as DiscoveredRepo[]));
+    }
+    return ok(applyFilters(repos, filters));
+  });
+}
+
+function applyFilters(
+  repos: readonly DiscoveredRepo[],
+  filters: DiscoveryFilters,
+): DiscoveryResult {
+  const rules: Array<(repo: DiscoveredRepo) => SkipReason> = [
     (repo) => {
       const isInternal = repo.visibility === "internal";
       if (filters.visibility === "internal" && !isInternal) {
-        return "visibility=internal";
+        return skippedBy("visibility=internal");
       }
       if (filters.visibility === "private" && isInternal) {
-        return "visibility=private";
+        return skippedBy("visibility=private");
       }
       return null;
     },
     (repo) => {
       if (filters.archived === "skip" && repo.archived) {
-        return ARCHIVED_REASON;
+        return skippedBy(ARCHIVED_REASON);
       }
       if (filters.archived === "only" && !repo.archived) {
-        return "archived=only";
+        return skippedBy("archived=only");
       }
       return null;
     },
     (repo) => {
       if (filters.forks === "exclude" && repo.fork) {
-        return "forks=exclude";
+        return skippedBy("forks=exclude");
       }
       if (filters.forks === "only" && !repo.fork) {
-        return "forks=only";
+        return skippedBy("forks=only");
       }
       return null;
     },
@@ -178,22 +189,28 @@ export async function discoverRepos(
         filters.topics.length > 0 &&
         !(repo.topics ?? []).some((topic) => filters.topics.includes(topic.toLowerCase()))
       ) {
-        return `topics (has none of: ${filters.topics.join(", ")})`;
+        return skippedBy(`topics (has none of: ${filters.topics.join(", ")})`);
       }
       return null;
     },
     (repo) => {
-      const hit = filters.exclude.find((pattern) => excludeMatches(pattern, repo.full_name));
-      return hit ? `exclude pattern "${hit}"` : null;
+      const at = filters.exclude.findIndex((exclude) => excludeMatches(exclude, repo.full_name));
+      const hit = filters.exclude[at];
+      return hit === undefined
+        ? null
+        : {
+            reason: `exclude pattern "${hit.pattern}"`,
+            sealedReason: `exclude pattern #${at + 1} (its text is hidden under private-repos: redact)`,
+          };
     },
   ];
   const kept: DiscoveredRepoRef[] = [];
-  const filtered = new Map<string, DiscoveredRepoRef[]>();
+  const filtered = new Map<string, SkipGroup>();
   for (const repo of repos) {
-    let reason: string | null = null;
+    let skipped: SkipReason = null;
     for (const rule of rules) {
-      reason = rule(repo);
-      if (reason) {
+      skipped = rule(repo);
+      if (skipped) {
         break;
       }
     }
@@ -201,52 +218,47 @@ export async function discoverRepos(
       slug: repo.full_name,
       visibility: normalizeVisibility(repo),
     };
-    if (!reason) {
+    if (!skipped) {
       kept.push(ref);
       continue;
     }
-    const group = filtered.get(reason);
+    const group = filtered.get(skipped.reason);
     if (group) {
-      group.push(ref);
+      group.repos.push(sealFiltered(ref));
     } else {
-      filtered.set(reason, [ref]);
+      filtered.set(skipped.reason, { ...skipped, repos: [sealFiltered(ref)] });
     }
   }
-  return {
-    repos: kept,
-    filtered: [...filtered.entries()].map(([reason, group]) => ({ reason, repos: group })),
-  };
+  return { repos: kept, filtered: [...filtered.values()] };
 }
 
 /**
- * One aggregate notice per filter reason: with "*" fleets, per-repo notices
- * would flood the annotations UI (GitHub caps annotations per step).
- * `redactPrivate` keeps private and internal repository names out of the
- * notice: only public slugs are listed, hidden ones become a count, and a
- * group with no public repos renders as a count with no names at all.
+ * One aggregate notice per filter reason: per-repo notices for a "*" fleet would flood the annotations UI (GitHub caps
+ * annotations per step). Under `redactPrivate` only public slugs are listed, hidden ones become a count, and every
+ * notice states the sealed reason, so no pattern's text is printed; under `show` the operator opted into naming them,
+ * so the seal opens here.
  */
-export function formatSkipNotice(
-  group: { reason: string; repos: DiscoveredRepoRef[] },
-  redactPrivate: boolean,
-): string {
-  const named = redactPrivate
-    ? group.repos.filter((repo) => repo.visibility === "public")
-    : group.repos;
+export function formatSkipNotice(group: SkipGroup, redactPrivate: boolean): string {
+  const named: string[] = redactPrivate
+    ? group.repos.flatMap((repo) => (repo.visibility === "public" ? [repo.slug] : []))
+    : group.repos.map((repo) => (isPrivate(repo.slug) ? revealPrivate(repo.slug) : repo.slug));
   const hidden = group.repos.length - named.length;
-  const hiddenCount = `${hidden} private or internal ${hidden === 1 ? "repository" : "repositories"}`;
-  const shown = named
-    .slice(0, 20)
-    .map((repo) => repo.slug)
-    .join(", ");
+  const hiddenCount = countNoun(
+    hidden,
+    "private or internal repository",
+    "private or internal repositories",
+  );
+  const shown = named.slice(0, 20).join(", ");
   const more = named.length > 20 ? `, and ${named.length - 20} more` : "";
   const hiddenTail = hidden > 0 ? `, and ${hiddenCount}` : "";
   const names = named.length > 0 ? `: ${shown}${more}${hiddenTail}` : "";
   const count =
     named.length === 0 && hidden > 0
       ? hiddenCount
-      : `${group.repos.length} ${group.repos.length === 1 ? "repository" : "repositories"}`;
+      : countNoun(group.repos.length, "repository", "repositories");
   if (group.reason === ARCHIVED_REASON) {
     return `repos: "*" discovery skipped ${count} because settings writes fail on archived repositories; unarchive them to manage them${names}`;
   }
-  return `repos: "*" discovery skipped ${count} by ${group.reason}${names}`;
+  const reason = redactPrivate ? (group.sealedReason ?? group.reason) : group.reason;
+  return `repos: "*" discovery skipped ${count} by ${reason}${names}`;
 }

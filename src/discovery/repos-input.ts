@@ -1,55 +1,62 @@
-/** Parsing for the "repos" input: explicit slugs or "*" discovery. */
+/**
+ * The list-input grammar (entries separated by a newline or a comma) and the `repos` input built on it: owner/name
+ * slugs, or "*" alone for discovery. A wildcard beside explicit entries is refused as such; a list without one
+ * names every malformed or repeated entry in one problem.
+ */
 
-import { SLUG_RE } from "./targets.js";
+import { err, ok, type Result } from "neverthrow";
+import { type SlugKey, slugKey } from "../github/slug.js";
+import type { ProblemOf } from "../problem.js";
+import { parseRepoSlug, type RepoRef } from "./targets.js";
 
-/** Parse the repos input: comma/newline-separated slugs, or exactly "*". */
-export function parseReposInput(
-  raw: string,
-): { slugs: string[]; discover: boolean } | { error: string } {
-  const items = raw
-    .split(/[\n,]/)
+/** What separates the entries of a list input; a single path can never contain one. */
+export const LIST_SEPARATOR = /[\n,]/;
+
+export function splitList(value: string): string[] {
+  return value
+    .split(LIST_SEPARATOR)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+export function parseReposInput(
+  raw: string,
+): Result<
+  { repos: RepoRef[]; discover: boolean },
+  ProblemOf<"repos-input-wildcard-mixed" | "repos-input-invalid-entries">
+> {
+  const items = splitList(raw);
   if (items.includes("*")) {
     if (items.length > 1) {
-      return {
-        error: `the "repos" input mixes "*" with explicit repositories. Use "*" alone to discover every repository the token owns, or list the repositories without it`,
-      };
+      return err({ code: "repos-input-wildcard-mixed" });
     }
-    return { slugs: [], discover: true };
+    return ok({ repos: [], discover: true });
   }
-  // Malformed and repeated entries are collected across the whole list and
-  // reported once, so N bad entries cost one run to discover, not N. Both
-  // pools are Sets: a bad entry pasted twice is one offender, not two.
-  const seen = new Set<string>();
+  // Malformed and repeated entries are collected across the whole list, so N bad entries cost one run to discover, not
+  // N; the pools are Sets, so a bad entry pasted twice is one offender.
+  const seen = new Set<SlugKey>();
   const invalid = new Set<string>();
   const duplicated = new Set<string>();
+  const repos: RepoRef[] = [];
   for (const item of items) {
-    if (!SLUG_RE.test(item)) {
+    const parsed = parseRepoSlug(item);
+    if (parsed.isErr()) {
       invalid.add(item);
       continue;
     }
-    const key = item.toLowerCase();
+    const key = slugKey(item);
     if (seen.has(key)) {
       duplicated.add(item);
     }
     seen.add(key);
+    repos.push(parsed.value);
   }
   if (invalid.size > 0 || duplicated.size > 0) {
-    const parts: string[] = [];
-    if (invalid.size > 0) {
-      parts.push(
-        `${[...invalid].map((item) => `"${item}"`).join(", ")} ${invalid.size === 1 ? "is not an owner/name slug" : "are not owner/name slugs"} (use values like "octocat/hello-world", comma- or newline-separated)`,
-      );
-    }
-    if (duplicated.size > 0) {
-      parts.push(
-        `${[...duplicated].map((item) => `"${item}"`).join(", ")} ${duplicated.size === 1 ? "is" : "are"} listed more than once (keep exactly one entry per repository)`,
-      );
-    }
-    return {
-      error: `the "repos" input has ${invalid.size + duplicated.size} invalid entr${invalid.size + duplicated.size === 1 ? "y" : "ies"}: ${parts.join("; ")}. Or use "*" alone to discover repositories`,
-    };
+    return err({
+      code: "repos-input-invalid-entries",
+      invalid: [...invalid],
+      duplicated: [...duplicated],
+    });
   }
-  return { slugs: items, discover: false };
+  return ok({ repos, discover: false });
 }

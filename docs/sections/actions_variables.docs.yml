@@ -1,0 +1,44 @@
+sections_table:
+  endpoints: Actions variables CRUD
+  notes: >-
+    plain-text variables upserted by name (case-insensitive); values read back in full, so check
+    mode diffs them exactly
+coverage:
+  - area: "[Actions variables](https://docs.github.com/en/rest/actions/variables)"
+    endpoints: [list, create, update, remove]
+    notes:
+      - >-
+        GET/POST /repos/{owner}/{repo}/actions/variables and PATCH/DELETE
+        /repos/{owner}/{repo}/actions/variables/{name}: plain-text repository variables, upserted by
+        name.
+      - >-
+        Names are case-insensitive (GitHub stores them uppercased regardless of how they are entered),
+        so matching and duplicate rejection compare uppercased names.
+      - >-
+        Values read back in full, which is what makes exact check-mode diffing possible; undeclared
+        variables are DELETED by default, kept as notes under the wrapped `_undeclared: keep` form.
+      - >-
+        A declared created_at or updated_at, which the GET reports and neither write takes, is named
+        by a note in check and in apply, whatever the live variable holds.
+      - >-
+        The list endpoint caps per_page at 30 (not the usual 100), which the page loop honors so a
+        large inventory is never truncated.
+      - >-
+        Secrets are write-only material and deliberately NOT this section: they live in the
+        `actions_secrets` section above.
+      - Snapshot reads the variables back as name and value entries under the delete default.
+schema:
+  SettingsFile.actions_variables: >-
+    GitHub Actions repository variables, upserted by name; undeclared ones are DELETED by default
+    (the wrapped form can set `_undeclared: keep`). Names are case-insensitive (GitHub stores them
+    uppercased). Values are plain text BY DESIGN - variables are readable configuration, which is
+    what makes check-mode diffing possible; secrets are write-only material and deliberately not
+    this section.
+  ActionsVariableConfig: >-
+    One GitHub Actions repository variable, matched by case-insensitive name; workflows read it
+    through the `vars` context.
+  ActionsVariableConfig.name: >-
+    The variable name, the natural key; case-insensitive (stored uppercased by GitHub). GitHub's
+    naming rule is checked when the file is parsed, before any API call: ASCII letters, digits, and
+    underscores only, not starting with a digit, and not starting with the reserved `GITHUB_` prefix
+    in any case.

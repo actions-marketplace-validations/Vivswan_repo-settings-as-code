@@ -1,16 +1,14 @@
 /**
- * The mock's secrets crypto proof, at the pipeline level: a PUT's ciphertext
- * is UNSEALED with the fixed test keypair (verifying key decode, sealed-box
- * construction, and base64 round-trip), the state stores a deterministic
- * digest and never the plaintext, create answers 201 and update 204, and a
- * re-write of the same value keeps the digest and created_at stable while
- * updated_at moves, exactly like GitHub (the idempotence snapshot excludes
- * only that volatile field).
+ * The mock's secrets crypto proof at the pipeline level. A same-value re-write keeps the digest and
+ * created_at while updated_at MOVES, exactly like GitHub; the idempotence snapshot excludes only that field.
  */
 
 import { beforeAll, describe, expect, test } from "bun:test";
-import { sealSecretValue } from "../../../src/sections/shared/secrets-engine.js";
-import { parseScenario, type Scenario } from "../schema.js";
+import {
+  decodeBase64,
+  sealForGithub,
+} from "../../../src/sections/shared/secrets-and-variables/sealed-box.js";
+import { parseScenario, type Scenario } from "../scenario.js";
 import { newPipelineRunState } from "./contract.js";
 import { runPipeline } from "./routes.js";
 import {
@@ -53,7 +51,10 @@ describe("mock secrets crypto", () => {
 
   test("PUT unseals, stores name + digest (never the plaintext), 201 then 204", async () => {
     const state = buildState(undefined, "org");
-    const sealed = await sealSecretValue("plain-one", MOCK_SECRETS_PUBLIC_KEY);
+    const sealed = sealForGithub(
+      decodeBase64(MOCK_SECRETS_PUBLIC_KEY)._unsafeUnwrap(),
+      "plain-one",
+    );
     const path = "/repos/e2e-owner/e2e-repo/actions/secrets/DEPLOY_TOKEN";
     const created = request(state, "PUT", path, {
       encrypted_value: sealed,
@@ -64,14 +65,13 @@ describe("mock secrets crypto", () => {
     expect(state.actions_secret_digests.DEPLOY_TOKEN).toBe(secretDigest("plain-one"));
     expect(JSON.stringify(state)).not.toContain("plain-one");
 
-    // A re-seal of the SAME value produces different ciphertext but the same
-    // digest: 204, no new entry, created_at untouched - and updated_at MOVES,
-    // exactly like GitHub (the idempotence snapshot excludes it for that
-    // reason; the digest is what proves the value did not change).
     const before = state.actions_secrets[0] as Record<string, unknown>;
     const createdAt = before.created_at;
     const updatedAtFirst = before.updated_at;
-    const resealed = await sealSecretValue("plain-one", MOCK_SECRETS_PUBLIC_KEY);
+    const resealed = sealForGithub(
+      decodeBase64(MOCK_SECRETS_PUBLIC_KEY)._unsafeUnwrap(),
+      "plain-one",
+    );
     expect(resealed).not.toBe(sealed);
     const updated = request(state, "PUT", path, {
       encrypted_value: resealed,
@@ -84,8 +84,10 @@ describe("mock secrets crypto", () => {
     expect(after.created_at).toBe(createdAt);
     expect(after.updated_at).not.toBe(updatedAtFirst);
 
-    // A rotated value keeps the entry but moves the digest.
-    const rotated = await sealSecretValue("plain-two", MOCK_SECRETS_PUBLIC_KEY);
+    const rotated = sealForGithub(
+      decodeBase64(MOCK_SECRETS_PUBLIC_KEY)._unsafeUnwrap(),
+      "plain-two",
+    );
     expect(
       request(state, "PUT", path, { encrypted_value: rotated, key_id: MOCK_SECRETS_KEY_ID })
         .response.status,
@@ -96,7 +98,7 @@ describe("mock secrets crypto", () => {
   test("a wrong key_id or an unopenable ciphertext is rejected with 422", async () => {
     const state = buildState(undefined, "org");
     const path = "/repos/e2e-owner/e2e-repo/actions/secrets/X";
-    const sealed = await sealSecretValue("v", MOCK_SECRETS_PUBLIC_KEY);
+    const sealed = sealForGithub(decodeBase64(MOCK_SECRETS_PUBLIC_KEY)._unsafeUnwrap(), "v");
     expect(
       request(state, "PUT", path, { encrypted_value: sealed, key_id: "wrong" }).response.status,
     ).toBe(422);

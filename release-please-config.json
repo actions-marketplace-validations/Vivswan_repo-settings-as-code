@@ -2,28 +2,30 @@
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": true,
-  "include-component-in-tag": false,
-  "skip-github-release": true,
-  "last-release-sha": "046adf3b24454f26f569850630809bcf481f8b84",
+  "commit-search-depth": 5000,
+  "include-component-in-tag": true,
   "packages": {
     ".": {
       "release-type": "simple",
+      "component": "source",
+      "pull-request-title-pattern": "chore${scope}: release ${version}",
       "initial-version": "1.0.0",
-      "release-as": "2.0.1",
       "draft": true,
+      "force-tag-creation": true,
       "extra-files": [
         "README.md",
-        "docs/start/getting-started.md",
-        "docs/operate/check-mode.md",
-        "docs/operate/multi-repo.md",
-        "docs/start/migrating-from-probot.md",
-        "docs/playbooks/drift-attestation.md",
-        "docs/playbooks/fleet-baseline-rings.md",
-        "docs/playbooks/incident-freeze.md",
-        "docs/playbooks/preview-blast-radius.md",
-        "docs/playbooks/trust-tiers.md",
-        "docs/reference/secrets-and-vaults.md",
-        ".github/ISSUE_TEMPLATE/bug_report.yml"
+        {
+          "type": "generic",
+          "path": "docs/**/*.md",
+          "glob": true
+        },
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        "src/flows/snapshot.ts",
+        {
+          "type": "json",
+          "path": "package.json",
+          "jsonpath": "$.version"
+        }
       ]
     }
   }

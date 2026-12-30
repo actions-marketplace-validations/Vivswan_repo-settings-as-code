@@ -1,0 +1,302 @@
+sections_table:
+  endpoints: >-
+    protected-branch listing + classic branch protection + required-signatures sub-endpoint +
+    app-by-slug actor lookup +
+    GraphQL BranchProtectionRules + BranchProtectionRulesSnapshot + BranchProtectionRepository +
+    BranchProtectionActorUser + BranchProtectionActorTeam + CreateBranchProtectionRule +
+    UpdateBranchProtectionRule + DeleteBranchProtectionRule
+  notes: >-
+    `protection: null` removes protection; the protection PUT drops `required_signatures`, so
+    declare it on any branch already carrying it; `force_push_bypassers` (users, `org/team`,
+    `app/slug`) and `required_deployments` ride the GraphQL rule mutation; wildcard entries
+    (`release/*`) reconcile entirely through GraphQL with a fixed key set; add Contents: read so
+    check mode can tell a missing branch from an unprotected one
+coverage:
+  - area: "[Classic branch protection](https://docs.github.com/en/rest/branches/branch-protection)"
+    endpoints: [getProtection, putProtection, removeProtection, branchProbe, listProtected]
+    notes:
+      - >-
+        Covers literal branches, wildcard patterns, force-push bypass actors, and required
+        deployments; the last three have their own rows below.
+      - >-
+        PUT /repos/{owner}/{repo}/branches/{branch}/protection passthrough; the four required keys
+        are null-filled; protection: null issues DELETE (deleteBranchProtectionRule for a wildcard
+        entry).
+      - >-
+        GET /repos/{owner}/{repo}/branches/{branch} probes whether a literal branch exists, so check
+        mode can tell a missing branch from an unprotected one; the probe needs Contents: read.
+      - >-
+        What the settings file alone shows wrong is refused before any request, naming the key and
+        the fix: required_status_checks without strict or without a check list (contexts or checks),
+        required_approving_review_count outside 0-6, and the GET-only vocabulary a copied GET
+        response carries (name, enabled, enforcement_level, url and *_url keys, at any depth).
+      - >-
+        Also refused at parse: an actor object copied from the GET into restrictions,
+        dismissal_restrictions, or bypass_pull_request_allowances, where the PUT takes login/slug
+        strings (the refusal names the string to write).
+      - >-
+        Every boolean of the PUT body is typed: the eight controls (enforce_admins through
+        allow_fork_syncing) and the review settings dismiss_stale_reviews,
+        require_code_owner_reviews, and require_last_push_approval. A quoted value ("yes", "no") is
+        refused at parse on a literal branch and a wildcard rule alike, and a copied {url, enabled}
+        wrapper at its control, naming the boolean to declare.
+      - >-
+        null means off under enforce_admins and allow_force_pushes, the two controls whose PUT
+        schema spells off that way: check compares it as false and both the PUT and a wildcard
+        rule's mutation are sent false, so a check right after an apply is clean.
+      - >-
+        Under any other of those booleans a literal branch refuses null at parse (the PUT answers 422
+        to it). A wildcard rule still takes it, since the mutation's Boolean inputs are nullable;
+        write false there to turn a control off. required_signatures and
+        required_status_checks.strict refuse null on every entry.
+      - >-
+        Check mode flattens the GET shape ({enabled} wrappers, actor objects -> login/slug strings,
+        *_url dropped) to compare like with like (src/sections/branches/index.ts flattenProtection).
+      - >-
+        Check mode notes a declared key outside the PUT vocabulary that the GET never echoes as never
+        converging; a documented key the GET omits, such as an off control, is drift the PUT resolves.
+      - >-
+        Actor logins and slugs compare case-insensitively (GitHub matches them in any case and reads
+        back its own spelling), and a live review block without dismissal_restrictions or
+        bypass_pull_request_allowances compares as the all-empty holder, which is how GitHub reads an
+        empty one back.
+      - >-
+        Every write is drift-gated: the PUT is planned when a declared key diverges or when the
+        replacing PUT would remove a live setting the file omits, and a converged branch plans
+        nothing.
+      - >-
+        A live restrictions holder with empty users, teams, and apps is such a setting (it lets nobody
+        push, and GitHub omits the key only when the branch is unrestricted), so a file that omits
+        restrictions is told the PUT would lift it; declaring the all-empty holder keeps it.
+      - >-
+        Snapshot lists the protected branches (GET /repos/{owner}/{repo}/branches?protected=true) and
+        reads each one's classic protection back in the PUT vocabulary, controls that are off
+        omitted.
+      - >-
+        The snapshot writes the required checks in both spellings the PUT takes, `contexts` and
+        `checks` (an any-App check as app_id -1, the PUT's spelling of GitHub's null read-back, which
+        the diff normalizes the same way); a listed branch whose protection read answers 404 (a
+        ruleset protects it) is left out.
+  - area: >-
+      [Required
+      signatures](https://docs.github.com/en/rest/branches/branch-protection#create-commit-signature-protection)
+    keys: required_signatures
+    endpoints: [sigPost, sigDelete]
+    notes:
+      - >-
+        One of three routed keys that never ride the PUT: the PUT silently drops required_signatures,
+        so it goes through its own POST/DELETE .../protection/required_signatures sub-endpoint when it
+        drifts and again after any planned PUT.
+      - >-
+        Declared true POSTs, false DELETEs, undeclared is untouched; a GET that omits the field reads
+        as false.
+      - >-
+        GitHub does not document whether the PUT preserves an existing requirement, so declare the
+        toggle on any branch that carries one.
+  - area: >-
+      [Force-push bypassers and required
+      deployments](https://docs.github.com/en/graphql/reference/branches#mutation-updatebranchprotectionrule)
+    keys: force_push_bypassers, required_deployments
+    endpoints: [rulesQuery, rulesSnapshot, actorUser, actorTeam, appLookup, updateRule]
+    notes:
+      - >-
+        The other two routed keys: both are REST-invisible entirely and ride ONE
+        updateBranchProtectionRule GraphQL mutation on the same terms as required_signatures, when
+        they drift and again after any planned protection PUT.
+      - >-
+        force_push_bypassers is a list of actor strings - a bare login is a user, "org/team-slug" a
+        team, "app/slug" a GitHub App - resolved to node ids when apply executes, ahead of the
+        section's first write, so a misspelled actor fails before any write lands (check mode issues
+        no lookup and reports the drift).
+      - >-
+        Users and teams resolve through GraphQL (the BranchProtectionActorUser and
+        BranchProtectionActorTeam lookups, new-format ids), Apps through the public GET
+        /apps/{app_slug} REST lookup, whose node_id can still be the legacy format for old Apps
+        (GitHub accepts it with a deprecation warning).
+      - >-
+        required_deployments takes {environments: [...]}; declaring null turns the requirement off,
+        an absent key leaves the live state untouched.
+      - >-
+        CAVEAT (verified live): GitHub SILENTLY drops required-deployment environment names that do
+        not exist while the mutation succeeds, so apply verifies the mutation's read-back and fails
+        loudly naming any dropped name - the environments section runs before branches, so
+        environments declared in the same file exist by then.
+      - >-
+        Actor and environment names compare case-insensitively (GitHub canonicalizes them), and the
+        routed lists reject duplicate names upfront.
+  - area: >-
+      [Wildcard branch protection
+      rules](https://docs.github.com/en/graphql/reference/branches#object-branchprotectionrule)
+    endpoints:
+      - rulesQuery
+      - repoLookup
+      - createRule
+      - updateRule
+      - deleteRule
+      - actorUser
+      - actorTeam
+      - appLookup
+      - rulesSnapshot
+    notes:
+      - >-
+        WILDCARD entries (a name containing `*`, `?`, or `[`, e.g. release/*) are invisible to the
+        REST endpoints (their docs point wildcard use at the GraphQL API), so they reconcile entirely
+        through the createBranchProtectionRule/updateBranchProtectionRule/deleteBranchProtectionRule
+        mutations against the Repository.branchProtectionRules read.
+      - A create addresses the repository node id the BranchProtectionRepository query fetches.
+      - >-
+        A wildcard protection accepts exactly the keys this section can round-trip through the
+        GraphQL rule surface: enforce_admins (its isAdminEnforced twin live-verified bidirectionally
+        against the REST view of the same rule), required_linear_history, allow_force_pushes,
+        allow_deletions, block_creations, required_conversation_resolution, lock_branch,
+        allow_fork_syncing, and required_signatures.
+      - >-
+        Also accepted on a wildcard rule: required_status_checks (strict, contexts),
+        required_pull_request_reviews (required_approving_review_count, require_code_owner_reviews,
+        dismiss_stale_reviews, require_last_push_approval), force_push_bypassers, and
+        required_deployments.
+      - >-
+        Anything else is rejected upfront, pointing at rulesets as the recommended path for new
+        configuration: this section neither reads nor writes the rule's push, dismissal, or review-bypass
+        actor lists over GraphQL, so restrictions, dismissal_restrictions, and
+        bypass_pull_request_allowances (login and slug strings in the file) are not managed on a
+        wildcard rule; force_push_bypassers is, through its own key.
+      - >-
+        The rules query fires only when an entry has a wildcard name or declares a GraphQL-routed key
+        (a pure-REST declaration issues no GraphQL request).
+      - >-
+        That also scopes the undeclared-rule NOTE: only a run whose declaration fires the query
+        reports a live wildcard rule the file does not declare, as a note and never a deletion.
+      - >-
+        Wildcard updates have PATCH semantics (an omitted key keeps its live value, unlike the literal
+        PUT's replace).
+      - >-
+        The snapshot's own rules read is BranchProtectionRulesSnapshot, the planner's selection under
+        a declaration that tolerates no denial: a concealed 404 is a permission-denied failure naming the
+        grant, which the engine turns into a skipped section under on-missing-permission: warn and a
+        failed run under fail, instead of reading as no rules.
+      - >-
+        That read supplies the GraphQL-only surface: a literal entry carries its force_push_bypassers
+        (actor strings in the file's spelling, sorted) and required_deployments when set, an empty
+        allowance list and an off requirement omitted since an absent routed key leaves the live
+        value untouched.
+      - Every wildcard rule is written as its own snapshot entry with the off controls dropped.
+      - >-
+        A branch only a wildcard rule protects is NOT written as a literal entry (the REST read serves
+        that rule's protection under the branch's name, and a literal entry would create a second
+        rule on apply).
+      - >-
+        A literal-pattern rule whose branch the REST read did not surface (no such branch, or a denied
+        probe) is a note, since a literal entry applies through the PUT that needs the branch.
+schema:
+  SettingsFile.branches: Classic branch protection per branch.
+  BranchConfig: Classic protection for one branch name or wildcard pattern.
+  BranchConfig.name: >-
+    The branch name, or a wildcard pattern (any name containing `*`, `?`, or `[`, e.g. "release/*").
+    A literal name applies through the REST protection endpoints; a wildcard rule is REST-invisible,
+    so it applies entirely through the GraphQL branch-protection-rule mutations and its protection
+    accepts only the keys this action can round-trip through that surface (the validator names them;
+    prefer rulesets for new pattern-based configuration).
+  BranchConfig.protection: PUT .../protection payload; null removes protection (Probot parity).
+  BranchProtectionConfig: >-
+    The protection PUT payload, passed through verbatim except its routed keys; a key the GET never
+    echoes is noted as never converging. Refused upfront, naming the fix: a copied GET response's
+    keys (`name`, `enabled`, `enforcement_level`, `url` and `*_url`, at any depth), a status-check
+    requirement without `strict` or a check list, a review count outside 0-6, a quoted boolean,
+    and, on a literal branch, a `null` the PUT does not take.
+  BranchProtectionConfig.enforce_admins: >-
+    Enforce the protection for administrators too. `null` is the PUT's own spelling of off here: it
+    reads as `false` on a literal branch and a wildcard rule alike, and is sent as `false`.
+  BranchProtectionConfig.required_linear_history: >-
+    Require a linear commit history, so no merge commit can be pushed. An unquoted `true` or
+    `false`, like every boolean here; a literal branch refuses `null`.
+  BranchProtectionConfig.allow_force_pushes: >-
+    Allow force pushes by anyone with write access. `null` is the PUT's own spelling of off here: it
+    reads as `false` on a literal branch and a wildcard rule alike, and is sent as `false`.
+  BranchProtectionConfig.allow_deletions: Allow anyone with write access to delete the branch.
+  BranchProtectionConfig.block_creations: >-
+    With `restrictions`, also block a push that creates a matching branch unless its actor may push.
+  BranchProtectionConfig.required_conversation_resolution: Require every review conversation to be resolved before merging.
+  BranchProtectionConfig.lock_branch: Make the branch read-only, so nobody can push to it.
+  BranchProtectionConfig.allow_fork_syncing: Whether a locked branch still lets users pull changes from upstream.
+  BranchProtectionConfig.required_status_checks: >-
+    Require status checks to pass before merging; `null` turns the requirement off. A mapping
+    carries `strict` and one of `contexts` or `checks`, since GitHub's protection PUT rejects the
+    requirement without either.
+  BranchProtectionConfig.required_status_checks|0.strict: >-
+    Whether the branch must also be up to date with its base before merging; `false` requires only
+    the checks to pass.
+  BranchProtectionConfig.required_status_checks|0.contexts: >-
+    The required checks by name; `[]` keeps the requirement on while requiring none.
+  BranchProtectionConfig.required_status_checks|0.checks: >-
+    The required checks as {context, app_id} pairs, the PUT's second spelling of the list; the names
+    are derived into `contexts` for the PUT when the file declares only `checks`. GitHub's PUT takes
+    no other field in an item, so any other key is refused upfront, named, with the fix.
+  BranchProtectionConfig.required_status_checks|0.checks[].context: The name of the required check.
+  BranchProtectionConfig.required_status_checks|0.checks[].app_id: >-
+    The id of the GitHub App that must report the check. `-1` lets any App report it (`null`,
+    GitHub's read-back spelling of the same, is sent as `-1`); an omitted id pins whichever App
+    reported it last.
+  BranchProtectionConfig.required_pull_request_reviews: >-
+    Require pull request reviews before merging; `null` turns the requirement off. A key beside the
+    ones described here passes through to the PUT.
+  BranchProtectionConfig.required_pull_request_reviews|0.dismiss_stale_reviews: Dismiss approving reviews when someone pushes a new commit.
+  BranchProtectionConfig.required_pull_request_reviews|0.require_code_owner_reviews: Require a review from a code owner before merging.
+  BranchProtectionConfig.required_pull_request_reviews|0.require_last_push_approval: >-
+    Require the most recent push to be approved by someone other than the person who pushed it.
+  BranchProtectionConfig.required_pull_request_reviews|0.required_approving_review_count: >-
+    Approving reviews required before merging: 1 to 6, or 0 to require no approvals. GitHub accepts
+    no other value, so the file is refused upfront instead of the PUT failing at apply.
+  BranchProtectionConfig.required_pull_request_reviews|0.dismissal_restrictions: >-
+    Who may dismiss pull request reviews, as `users`, `teams`, and `apps` lists of login/slug
+    strings, each list optional; an empty mapping lets anyone with push access dismiss. GitHub's GET
+    expands each actor into an object, which the PUT rejects, so a copied one is refused naming the
+    string to write.
+  BranchProtectionConfig.required_pull_request_reviews|0.dismissal_restrictions.users: User logins ("octocat").
+  BranchProtectionConfig.required_pull_request_reviews|0.dismissal_restrictions.teams: Team slugs ("platform-team").
+  BranchProtectionConfig.required_pull_request_reviews|0.dismissal_restrictions.apps: GitHub App slugs ("deploy-gate").
+  BranchProtectionConfig.required_pull_request_reviews|0.bypass_pull_request_allowances: >-
+    Who may push without a pull request review, as `users`, `teams`, and `apps` lists of login/slug
+    strings, each list optional. GitHub's GET expands each actor into an object, which the PUT
+    rejects, so a copied one is refused naming the string to write.
+  BranchProtectionConfig.required_pull_request_reviews|0.bypass_pull_request_allowances.users: User logins ("octocat").
+  BranchProtectionConfig.required_pull_request_reviews|0.bypass_pull_request_allowances.teams: Team slugs ("platform-team").
+  BranchProtectionConfig.required_pull_request_reviews|0.bypass_pull_request_allowances.apps: GitHub App slugs ("deploy-gate").
+  BranchProtectionConfig.restrictions: >-
+    Who may push to the branch, as `users`, `teams`, and `apps` lists of login/slug strings; the PUT
+    requires `users` and `teams` (`[]` when none) and takes `apps` as optional, so a mapping missing
+    either is refused upfront. An all-empty mapping lets nobody push, `null` lifts the restriction,
+    and a copied GET actor object is refused naming the string to write. Literal branches only;
+    wildcard rules point at the rulesets section.
+  BranchProtectionConfig.restrictions|0.users: User logins ("octocat"); required, `[]` when none.
+  BranchProtectionConfig.restrictions|0.teams: Team slugs ("platform-team"); required, `[]` when none.
+  BranchProtectionConfig.restrictions|0.apps: GitHub App slugs ("deploy-gate"); optional.
+  BranchProtectionConfig.required_signatures: >-
+    Require signed commits on the branch. On a literal branch this is a routed key the protection
+    PUT silently drops, so it is applied through the POST/DELETE .../protection/required_signatures
+    sub-endpoint: when it drifts, and again after any protection PUT (GitHub does not document
+    whether the PUT preserves an existing requirement), so declare the toggle on any branch that
+    carries one - a declared value is pinned either way.
+
+    On a wildcard rule it rides the GraphQL rule mutation like every other key.
+  BranchProtectionConfig.force_push_bypassers: >-
+    Who may force-push to the branch when "allow force pushes" is in its "specify who" mode. Each
+    actor is one string: a bare login is a user ("octocat"), "org/team-slug" is a team, and
+    "app/slug" is a GitHub App.
+
+    A REST-invisible surface: on a literal branch this routed key is
+    stripped from the protection PUT and applied through the updateBranchProtectionRule GraphQL
+    mutation when it drifts, and again after any protection PUT; on a wildcard rule it rides the
+    create or update mutation with the rest of the rule. The live list is read back through GraphQL.
+
+    An empty list clears every allowance; an absent key leaves the live list untouched.
+  BranchProtectionConfig.required_deployments: >-
+    Require deployments to succeed before merging (the checkbox and its environment list).
+    REST-invisible like force_push_bypassers, so the routed key rides the same GraphQL mutation.
+    Declaring `null` turns the requirement OFF; an absent key leaves the live state untouched.
+
+    GitHub SILENTLY drops environment names that do not exist on the repository, so apply verifies
+    the mutation's read-back and fails loudly naming any dropped name; the environments section runs
+    before branches, so environments declared in the same settings file exist by the time this key
+    applies.
+  BranchProtectionConfig.required_deployments|0.environments: The environments whose deployments must succeed before merging.

@@ -1,291 +1,136 @@
 import { describe, expect, test } from "bun:test";
-
-import { applyDefaults } from "../../src/engine/merge.js";
-import {
-  runForRepo,
-  type ValidatedSettings,
-  validateSettingsDoc,
-} from "../../src/engine/orchestrate.js";
-import { collectSecretValues, targetSecretSource } from "../../src/engine/secrets.js";
-import type { Io } from "../../src/io.js";
+import { ok } from "neverthrow";
+import { type ValidatedSettings, validateSettingsDoc } from "../../src/engine/orchestrate.js";
+import { type SettingsSource, validateSecretRef } from "../../src/engine/secret-refs.js";
+import { collectSecretReferences, snapshotSecretReference } from "../../src/engine/secrets.js";
+import { SectionSelection } from "../../src/engine/section-selection.js";
+import { validateSectionShapes } from "../../src/engine/validate.js";
+import { silentIo } from "../../src/io.js";
 import type { SectionKey, SettingsFile } from "../../src/schema.js";
 import { SECTIONS } from "../../src/sections/registry.js";
-import { MockApi } from "../mock-api.js";
 
-/** The operator defaults under test: one fleet secret fanned out to targets. */
-const FLEET_DEFAULTS = {
-  actions_secrets: [{ name: "FLEET_TOKEN", value: "$FLEET_TOKEN" }],
-} as SettingsFile;
-
-/** Merge a target document over defaults and collect the surviving secret values. */
-function mergedValues(defaults: SettingsFile, targetDoc: SettingsFile) {
-  const { settings } = applyDefaults(defaults, targetDoc);
-  // The merge under test emits an unvalidated document; the collection walk
-  // is what these tests exercise, so the boundary cast lives here.
-  return collectSecretValues(settings as SettingsFile, SECTIONS, targetSecretSource(targetDoc));
-}
-
-function captureIo(): { io: Io; annotations: string[] } {
-  const annotations: string[] = [];
-  return {
-    io: {
-      annotate: (level, message) => annotations.push(`${level}: ${message}`),
-      log: () => {},
-      mask: () => {},
-    },
-    annotations,
-  };
-}
-
-/** The label collectSecretValues derives for the fleet secret entry. */
+/** The label the actions_secrets module derives for the fleet secret entry. */
 const FLEET_LABEL = 'the secret entry "FLEET_TOKEN"';
-/** The label webhooks derives for the test hook's config.secret. */
-const HOOK_LABEL = 'the webhook "https://x.test/h" config.secret';
 
-describe("secret provenance through the defaults merge", () => {
-  test("a target declaring nothing leaves the defaults' values operator-sourced", () => {
-    expect(mergedValues(FLEET_DEFAULTS, {} as SettingsFile)).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "operator" },
-    ]);
+/** One document shape per secret-declaring section; a new secret family fails the whole-document tests until its shape is added here. */
+const SECRET_SHAPES: Partial<Record<SectionKey, (ref: string) => unknown>> = {
+  actions_secrets: (ref) => [{ name: "S", value: ref }],
+  dependabot_secrets: (ref) => [{ name: "S", value: ref }],
+  codespaces_secrets: (ref) => [{ name: "S", value: ref }],
+  agents_secrets: (ref) => [{ name: "S", value: ref }],
+  webhooks: (ref) => [{ config: { url: "https://x.test/h", secret: ref } }],
+  environments: (ref) => [{ name: "prod", secrets: [{ name: "S", value: ref }] }],
+};
+
+/** Every secret-declaring section paired with its one-secret document. */
+function secretDocs(ref: string): Array<[SectionKey, SettingsFile]> {
+  return SECTIONS.filter((section) => section.secretValues !== undefined).map((section) => {
+    const make = SECRET_SHAPES[section.key];
+    expect(make, `no secret shape for section "${section.key}"`).toBeDefined();
+    if (!make) {
+      throw new Error(`no secret shape for section "${section.key}"`);
+    }
+    return [section.key, { [section.key]: make(ref) } as SettingsFile];
   });
+}
 
-  test("a target declaring an unrelated section leaves the defaults' values operator-sourced", () => {
-    const targetDoc = { labels: [{ name: "healthy", color: "00ff00" }] } as SettingsFile;
-    expect(mergedValues(FLEET_DEFAULTS, targetDoc)).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "operator" },
-    ]);
-  });
+/** The issues validation raises for one document under the provenance multi.ts decides for its kind. */
+function issuesUnder(doc: SettingsFile, source: SettingsSource): readonly string[] {
+  return validateSectionShapes(doc as Record<string, unknown>, "f.yml", source).match(
+    () => [],
+    (problem) => problem.issues,
+  );
+}
 
-  test("a target redeclaring the section owns the merged values, same string or not", () => {
-    const targetDoc = {
-      actions_secrets: [{ name: "FLEET_TOKEN", value: "$FLEET_TOKEN" }],
-    } as SettingsFile;
-    expect(mergedValues(FLEET_DEFAULTS, targetDoc)).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "target" },
-    ]);
-  });
+/** The operator's document as the run receives it: the collector takes validation's proof, never a raw file. */
+function validated(doc: SettingsFile): ValidatedSettings {
+  return validateSettingsDoc(doc, "f.yml", SectionSelection.ALL, silentIo()).match(
+    (settings) => settings,
+    (problem) => {
+      throw new Error(`fixture failed validation: ${JSON.stringify(problem)}`);
+    },
+  );
+}
 
-  test("the same reference string in a different target section never conflates", () => {
-    const targetDoc = {
-      webhooks: [{ config: { url: "https://x.test/h", secret: "$FLEET_TOKEN" } }],
-    } as SettingsFile;
-    expect(
-      mergedValues(FLEET_DEFAULTS, targetDoc).sort((a, b) => (a.section < b.section ? -1 : 1)),
-    ).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "operator" },
-      { section: "webhooks", label: HOOK_LABEL, value: "$FLEET_TOKEN", source: "target" },
-    ]);
-  });
-
-  test("a different reference in a target section attributes per section", () => {
-    const targetDoc = {
-      webhooks: [{ config: { url: "https://x.test/h", secret: "$HOOK_SECRET" } }],
-    } as SettingsFile;
-    expect(
-      mergedValues(FLEET_DEFAULTS, targetDoc).sort((a, b) => (a.section < b.section ? -1 : 1)),
-    ).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "operator" },
-      { section: "webhooks", label: HOOK_LABEL, value: "$HOOK_SECRET", source: "target" },
-    ]);
-  });
-
-  test("a target's null opt-out strips the section: nothing left to attribute", () => {
-    const targetDoc = { actions_secrets: null } as unknown as SettingsFile;
-    expect(mergedValues(FLEET_DEFAULTS, targetDoc)).toEqual([]);
-  });
-
-  test("the wrapped undeclared-policy form attributes like the plain array", () => {
-    const wrappedDefaults = {
-      actions_secrets: {
-        undeclared: "delete",
-        entries: [{ name: "FLEET_TOKEN", value: "$FLEET_TOKEN" }],
-      },
-    } as SettingsFile;
-    expect(mergedValues(wrappedDefaults, {} as SettingsFile)).toEqual([
-      { section: "actions_secrets", label: FLEET_LABEL, value: "$FLEET_TOKEN", source: "operator" },
-    ]);
-    const targetDoc = {
-      actions_secrets: { entries: [{ name: "OWN_TOKEN", value: "$OWN_TOKEN" }] },
-    } as SettingsFile;
-    expect(mergedValues(wrappedDefaults, targetDoc)).toEqual([
-      {
-        section: "actions_secrets",
-        label: 'the secret entry "OWN_TOKEN"',
-        value: "$OWN_TOKEN",
-        source: "target",
-      },
-    ]);
-  });
-
-  test("a malformed target wrapper evicts the defaults' section: no operator value survives", () => {
-    // The merge's isMalformedWrapper guard keeps a target's broken wrapper
-    // (here: no entries array) from inheriting the defaults' entries - so
-    // there is no path where the operator's reference rides into a
-    // target-owned section. Shape validation reports the wrapper error; this
-    // pins that provenance never sees a value from the evicted section.
-    const targetDoc = { actions_secrets: { undeclared: "delete" } } as unknown as SettingsFile;
-    expect(mergedValues(FLEET_DEFAULTS, targetDoc)).toEqual([]);
-  });
-
-  test("no defaults-file secret value survives into a target-declared section, per section", () => {
-    // The availability half of the provenance invariant, made mechanical:
-    // attribution treats a target-declared section's merged values as the
-    // target's, which is sound only while the merge replaces every
-    // secret-bearing container wholesale. Arrays do that today; a future
-    // secretValues section on a DEEP-MERGED object shape would let a
-    // defaults value survive with "target" attribution and be over-refused.
-    // Every secretValues-declaring section must have a factory here, so a
-    // new secret family fails this test until its shape is covered.
-    const factories: Partial<Record<SectionKey, (ref: string) => unknown>> = {
-      actions_secrets: (ref) => [{ name: "S", value: ref }],
-      dependabot_secrets: (ref) => [{ name: "S", value: ref }],
-      codespaces_secrets: (ref) => [{ name: "S", value: ref }],
-      agents_secrets: (ref) => [{ name: "S", value: ref }],
-      webhooks: (ref) => [{ config: { url: "https://x.test/h", secret: ref } }],
-      environments: (ref) => [{ name: "prod", secrets: [{ name: "S", value: ref }] }],
-    };
-    for (const section of SECTIONS) {
-      if (section.secretValues === undefined) {
-        continue;
-      }
-      const make = factories[section.key];
-      expect(make, `no merge-invariant factory for secret section "${section.key}"`).toBeDefined();
-      if (!make) {
-        continue;
-      }
-      const defaults = { [section.key]: make("$DEFAULTS_ONLY_REF") } as SettingsFile;
-      const targetDoc = { [section.key]: make("$TARGET_ONLY_REF") } as SettingsFile;
-      const values = mergedValues(defaults, targetDoc);
-      expect(values.length, `${section.key}: the target's value must survive`).toBeGreaterThan(0);
-      for (const value of values) {
-        expect(value.source, `${section.key}: target-declared section`).toBe("target");
-        expect(
-          value.value,
-          `${section.key}: a defaults value survived into the target's section`,
-        ).toBe("$TARGET_ONLY_REF");
-      }
+describe("secret provenance is one source per document, judged at validation", () => {
+  test("every secret-declaring section's reference is refused in a target document and admitted in an operator's, whatever the string", () => {
+    // The source is the document's, never the string's: a target naming the operator's own $FLEET_TOKEN gains nothing.
+    for (const [key, doc] of secretDocs("$FLEET_TOKEN")) {
+      expect(issuesUnder(doc, "operator"), `${key}: operator document`).toEqual([]);
+      expect(issuesUnder(doc, "target"), `${key}: target document`).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^${key}: .* uses the secret reference \\$FLEET_TOKEN in a target-fetched settings file`,
+          ),
+        ),
+      ]);
     }
   });
 
-  test("a target's environments array replaces the defaults' wholesale, nested secrets included", () => {
-    const envDefaults = {
-      environments: [{ name: "prod", secrets: [{ name: "D", value: "$FLEET_TOKEN" }] }],
-    } as SettingsFile;
-    expect(mergedValues(envDefaults, {} as SettingsFile)).toEqual([
-      {
-        section: "environments",
-        label: 'the secret entry "D" of environment "prod"',
-        value: "$FLEET_TOKEN",
-        source: "operator",
+  test("the wrapped undeclared-policy form is judged and collected like the plain array", () => {
+    const wrapped = {
+      actions_secrets: {
+        _undeclared: "delete",
+        entries: [{ name: "FLEET_TOKEN", value: "$FLEET_TOKEN" }],
       },
+    } as SettingsFile;
+    expect(issuesUnder(wrapped, "target")).toEqual([
+      expect.stringContaining(
+        `actions_secrets: ${FLEET_LABEL} uses the secret reference $FLEET_TOKEN`,
+      ),
     ]);
-    const targetDoc = {
-      environments: [{ name: "prod", secrets: [{ name: "T", value: "$ENV_SECRET" }] }],
+    expect(collectSecretReferences(validated(wrapped), SECTIONS)).toEqual([
+      { section: "actions_secrets", name: "FLEET_TOKEN" },
+    ]);
+  });
+
+  test("a document mixing several secret sections is collected throughout, in registry order", () => {
+    const doc = {
+      actions_secrets: [{ name: "A", value: "$A" }],
+      webhooks: [{ config: { url: "https://x.test/h", secret: "$H" } }],
+      environments: [{ name: "prod", secrets: [{ name: "E", value: "$E" }] }],
     } as SettingsFile;
-    expect(mergedValues(envDefaults, targetDoc)).toEqual([
-      {
-        section: "environments",
-        label: 'the secret entry "T" of environment "prod"',
-        value: "$ENV_SECRET",
-        source: "target",
-      },
+    // Registry order, so a dropped or duplicated reference fails the comparison.
+    expect(collectSecretReferences(validated(doc), SECTIONS)).toEqual([
+      { section: "environments", name: "E" },
+      { section: "actions_secrets", name: "A" },
+      { section: "webhooks", name: "H" },
+    ]);
+    expect(issuesUnder(doc, "target").map((issue) => issue.split(":")[0])).toEqual([
+      "environments",
+      "actions_secrets",
+      "webhooks",
     ]);
   });
 });
 
-describe("runForRepo with merged provenance", () => {
-  // The merged doc is branded through the REAL boundary, exactly like the
-  // run flows; an invalid merge output fails here instead of riding a cast.
-  const validated = (doc: unknown): ValidatedSettings => {
-    const silent: Io = { annotate: () => {}, log: () => {}, mask: () => {} };
-    const verdict = validateSettingsDoc(doc, "merged fixture", new Set(), silent);
-    if ("error" in verdict) {
-      throw new Error(`merged fixture failed validation: ${verdict.error}`);
-    }
-    return verdict.settings;
-  };
-  const runOpts = (settings: unknown, targetDoc: SettingsFile) => ({
-    repo: { owner: "o", name: "r", slug: "o/r" },
-    settings: validated(settings),
-    onMissingPermission: "fail" as const,
-    requiredSections: new Set<SectionKey>(),
-    onlySections: new Set<SectionKey>(),
-    secretSource: targetSecretSource(targetDoc),
-  });
-
-  test("the conflation case fails only the target's own section", async () => {
-    const targetDoc = {
-      webhooks: [{ config: { url: "https://x.test/h", secret: "$FLEET_TOKEN" } }],
-    } as SettingsFile;
-    const { settings } = applyDefaults(FLEET_DEFAULTS, targetDoc);
-    const api = new MockApi({});
-    const { io, annotations } = captureIo();
-    const result = await runForRepo(
-      api,
-      { ...runOpts(settings, targetDoc), mode: "check" as const },
-      io,
+describe("snapshotSecretReference", () => {
+  test("is injective across the names one store can hold and across stores holding one name", () => {
+    // INPUT_TOKEN and SECRET_INPUT_TOKEN are both legal GitHub secret names; a bare escape of the
+    // reserved INPUT_ prefix would have folded them into one variable.
+    const inStore = ["INPUT_TOKEN", "SECRET_INPUT_TOKEN", "GITHUB_PAT", "TOKEN"].map((name) =>
+      snapshotSecretReference("actions", name),
     );
-    expect(result.result).toBe("failed");
-    // Refusal names the webhook the target declared; the operator's
-    // actions_secrets section is not dragged down by string equality.
-    expect(result.outcomes).toEqual([
-      { key: "webhooks", status: "failed", detail: [expect.stringContaining("target-fetched")] },
+    expect(inStore).toEqual([
+      { variable: "SECRET_ACTIONS_INPUT_TOKEN", reference: "$SECRET_ACTIONS_INPUT_TOKEN" },
+      {
+        variable: "SECRET_ACTIONS_SECRET_INPUT_TOKEN",
+        reference: "$SECRET_ACTIONS_SECRET_INPUT_TOKEN",
+      },
+      { variable: "SECRET_ACTIONS_GITHUB_PAT", reference: "$SECRET_ACTIONS_GITHUB_PAT" },
+      { variable: "SECRET_ACTIONS_TOKEN", reference: "$SECRET_ACTIONS_TOKEN" },
     ]);
-    expect(annotations.filter((a) => a.includes("actions_secrets"))).toEqual([]);
-    expect(api.calls).toEqual([]);
-  });
-
-  test("the defaults' reference resolves when the target declared only an unrelated section", async () => {
-    const defaults = {
-      webhooks: [{ config: { url: "https://x.test/h", secret: "$FLEET_TOKEN" } }],
-    } as SettingsFile;
-    const targetDoc = { labels: [{ name: "healthy", color: "00ff00" }] } as SettingsFile;
-    const { settings } = applyDefaults(defaults, targetDoc);
-    const api = new MockApi({
-      "GET /repos/o/r/hooks?per_page=100&page=1": { data: [] },
-      "GET /repos/o/r/labels?per_page=100&page=1": { data: [] },
-    }).allowMutations("POST /repos/o/r/hooks", "POST /repos/o/r/labels");
-    const { io } = captureIo();
-    const result = await runForRepo(
-      api,
-      {
-        ...runOpts(settings, targetDoc),
-        mode: "apply" as const,
-        secretEnv: { FLEET_TOKEN: "fleet-plaintext" },
-      },
-      io,
+    const acrossStores = ["dependabot", "codespaces", "agents"].map(
+      (store) => snapshotSecretReference(store, "TOKEN").variable,
     );
-    expect(result.result).toBe("applied");
-    const hookPost = api.mutations().find((c) => c.path === "/repos/o/r/hooks") as unknown as {
-      payload?: { config?: { secret?: string } };
-    };
-    expect(hookPost?.payload?.config?.secret).toBe("fleet-plaintext");
-  });
-
-  test("a target reference in a section excluded by `sections` cannot poison the defaults' fan-out", async () => {
-    const targetDoc = {
-      webhooks: [{ config: { url: "https://x.test/h", secret: "$FLEET_TOKEN" } }],
-    } as SettingsFile;
-    const { settings } = applyDefaults(FLEET_DEFAULTS, targetDoc);
-    const api = new MockApi({
-      "GET /repos/o/r/actions/secrets?per_page=100&page=1": {
-        data: { total_count: 0, secrets: [] },
-      },
-    });
-    const { io } = captureIo();
-    const result = await runForRepo(
-      api,
-      {
-        ...runOpts(settings, targetDoc),
-        mode: "check" as const,
-        onlySections: new Set(["actions_secrets"]),
-      },
-      io,
+    expect(new Set([...inStore.map((r) => r.variable), ...acrossStores]).size).toBe(
+      inStore.length + acrossStores.length,
     );
-    // The excluded webhooks section contributes no values, and the merged
-    // actions_secrets section is the operator's: check reports the missing
-    // secret as drift instead of refusing the operator's own reference.
-    expect(result.result).toBe("drift");
-    expect(result.outcomes.find((o) => o.key === "actions_secrets")?.status).toBe("drift");
+    // Every minted reference passes the grammar the settings file enforces.
+    for (const { reference } of inStore) {
+      expect(validateSecretRef(reference, "operator", "x")).toEqual(
+        ok({ name: reference.slice(1) }),
+      );
+    }
   });
 });

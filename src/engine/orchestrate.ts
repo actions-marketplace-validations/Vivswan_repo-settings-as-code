@@ -1,34 +1,54 @@
 /**
- * Per-repository orchestration: the section pipeline (active-section
- * filter, preflight barrier, section loop) extracted from run() so the
- * same engine drives one repo (legacy mode) or many (multi-repo mode).
- * All output goes through the Io sink; the engine emits unprefixed lines
- * and callers decide how (or whether) to tag them per repository.
+ * The per-repository pipeline (active-section filter, preflight barrier, section loop) the single- and multi-repo flows
+ * share. All output goes through the Io sink; callers decide how to tag lines per repository.
  */
 
-import {
-  resolveSecretRefs,
-  type SettingsSource,
-  validateSecretRef,
-} from "../action/secret-refs.js";
+import { err, ok, type Result } from "neverthrow";
 import type { RepoRef } from "../discovery/targets.js";
-import type { GithubClient } from "../github/api.js";
+import type { GitHubClient } from "../github/api.js";
 import type { Io } from "../io.js";
-import { SECTION_KEYS, type SectionKey, type SettingsFile } from "../schema.js";
-import { PermissionDenied } from "../sections/contract/errors.js";
-import type { SectionContext, SectionResult } from "../sections/contract/module.js";
+import { isPlainObject, type ProvedPlain } from "../plain-data.js";
+import {
+  badDirectiveIssue,
+  type SettingsProblem,
+  singleDocumentRemovalIssue,
+  type TopLevelShape,
+  unknownDirectivesIssue,
+  unknownSectionsIssue,
+} from "../problem.js";
+import {
+  DOCUMENT_DIRECTIVE_KEYS,
+  SECTION_KEYS,
+  type SectionKey,
+  type SettingsFile,
+} from "../schema.js";
+import type { ValidatedInput } from "../sections/contract/declared.js";
+import { type SectionFailure, thrown } from "../sections/contract/errors.js";
+import {
+  type ExecTools,
+  type OnMissingPermission,
+  planCheckNotes,
+  planContext,
+  planDrift,
+} from "../sections/contract/plan.js";
 import { SECTIONS } from "../sections/registry.js";
-import type { MustBeNever } from "../types.js";
-import { collectSecretValues, type SectionSecretValue } from "./secrets.js";
+import { agree, countNoun } from "../text.js";
+import type { MustBeNever, UndeclaredPolicy } from "../types.js";
+import { unreadDirectiveNotes } from "./directives.js";
+import { executePlan } from "./execute.js";
+import { UNDECLARED_POLICIES } from "./layers.js";
+import type { RunOutcome } from "./outcome.js";
+import { resolveSecretRefs, type SettingsSource } from "./secret-refs.js";
+import { collectSecretReferences, type SectionSecretReference } from "./secrets.js";
+import type { SectionSelection } from "./section-selection.js";
+import { separateRemovals } from "./separate-removals.js";
+import { resolveUndeclaredPolicies } from "./undeclared.js";
 import { validateSectionShapes } from "./validate.js";
 
 /**
- * One section's end state, discriminated on `status` so an HTTP code can
- * only exist where it means something: `httpStatus` is the safe code of the
- * PermissionDenied behind a failed/skipped section (the redacted view
- * surfaces it as `HTTP 403` in place of the hidden detail), and the
- * `?: never` pin on the healthy arm makes a code on an applied/clean row
- * unrepresentable instead of merely filtered out.
+ * `httpStatus` is the safe code of the permission-denied failure behind a failed or skipped section (the redacted view shows it
+ * as `HTTP 403` in place of the hidden detail); the `?: never` pin makes a code on a healthy row unrepresentable, and a
+ * generic (non-denial) failure legitimately carries none.
  */
 export type SectionOutcome =
   | {
@@ -41,526 +61,589 @@ export type SectionOutcome =
       key: SectionKey;
       status: "failed" | "skipped";
       detail: string[];
-      /** Optional: a generic (non-denial) failure legitimately carries none. */
       httpStatus?: number;
     };
 
-/**
- * A settings document that passed validateSettingsDoc, and nothing else: the
- * brand has exactly one construction site (the success return below), so a
- * RepoRunOptions built from an unvalidated document is a compile error - the
- * "validate before run" ordering is carried by the type, not by call-site
- * discipline. The brand is compile-time only; at runtime the value is the
- * same plain document.
- */
+/** The brand's one minting site is mintValidatedSettings (below validateSettingsDoc), so a RepoRunOptions built from an unvalidated document is a compile error. */
 declare const validatedSettings: unique symbol;
-export type ValidatedSettings = SettingsFile & { readonly [validatedSettings]: true };
+
+/**
+ * The PARSED document zod built, never the caller's object. Each section's value reads back as ValidatedInput, the
+ * per-section proof every plan() takes, so the document is the only source of planner input.
+ */
+export type ValidatedSettings = {
+  [K in keyof SettingsFile]: K extends SectionKey ? ValidatedInput<K> : SettingsFile[K];
+} & { readonly [validatedSettings]: true };
 
 export interface RepoRunOptions {
-  /** The target repository, parsed at the caller's validated boundary. */
   repo: RepoRef;
   settings: ValidatedSettings;
   mode: "apply" | "check";
-  onMissingPermission: "fail" | "warn";
-  requiredSections: ReadonlySet<SectionKey>;
-  onlySections: ReadonlySet<SectionKey>;
-  /**
-   * Provenance of one section's secret-field values: which source DOCUMENT
-   * contributed the section that survived the merge. Omitted, every value is
-   * "operator" (single-repo settings, central files, and the defaults file
-   * are operator-authored). The multi-repo remote flow passes
-   * targetSecretSource(), built from the target-fetched document BEFORE the
-   * defaults merge, so a target-contributed section's references are refused
-   * even after the merge folds the documents together.
-   */
-  secretSource?: (section: SectionKey) => SettingsSource;
-  /**
-   * The environment secret references resolve from in apply mode. Tests
-   * inject a record; production omits it and process.env applies.
-   */
+  onMissingPermission: OnMissingPermission;
+  sections: SectionSelection;
   secretEnv?: Record<string, string | undefined>;
 }
 
+/** What one repository's apply or check ends in; a subset of RunOutcome, pinned below. */
 export type RepoResult = "applied" | "partial" | "clean" | "drift" | "failed" | "skipped";
 
-/**
- * Every RepoResult value, in the worst-first ranking worstOf() applies.
- * The single source for the aggregate ranking and for the action.yml
- * `result` output docs (the contract test imports this). The satisfies
- * clause and the exhaustiveness check below keep it locked to RepoResult:
- * a new result value that is not listed here fails to compile.
- */
-export const REPO_RESULTS = [
-  "failed",
-  "drift",
-  "partial",
-  "skipped",
-  "applied",
-  "clean",
-] as const satisfies readonly RepoResult[];
+type _UnrankedRepoResult = MustBeNever<Exclude<RepoResult, RunOutcome>>;
 
-/** Compile-time lockstep: a RepoResult value missing from REPO_RESULTS fails here. */
-type _UnlistedResult = MustBeNever<Exclude<RepoResult, (typeof REPO_RESULTS)[number]>>;
-
+/** One repository's apply or check; `preflightDenied` is non-empty when the preflight barrier refused to write anything. */
 export interface RepoRunResult {
   repo: string;
   result: RepoResult;
   outcomes: SectionOutcome[];
-  /** Non-empty when the preflight barrier refused to write anything. */
   preflightDenied: string[];
 }
 
-/** The keys of the skipped outcomes, derived at the read site. */
+/** The keys of the skipped rows, over any mode's section outcomes: only the closed status decides. */
 export function skippedSectionKeys(
-  outcomes: ReadonlyArray<Pick<SectionOutcome, "key" | "status">>,
+  outcomes: ReadonlyArray<{ key: SectionKey; status: string }>,
 ): SectionKey[] {
   return outcomes.filter((o) => o.status === "skipped").map((o) => o.key);
 }
 
+export interface ValidateOptions {
+  /** The run's `undeclared` input: the fallback for a list whose wrapper and file set no policy, before the list's default. */
+  readonly undeclared?: UndeclaredPolicy | undefined;
+
+  /** Who authored the document, "operator" when omitted; the multi-repo flow passes "target" for a target's own settings.yml, so a secret reference in it is refused here, with the rest of the document's problems. */
+  readonly secretSource?: SettingsSource | undefined;
+
+  /** A layer's way back from its standalone view to the file as written (`StandaloneView.asWritten`), for the path a warning names; a document judged as written passes none. */
+  readonly asWritten?: ((path: string) => string) | undefined;
+}
+
+/** What one section's run ends in: the drift it found (check) or the changes it made (apply), with its notes. */
+type Outcome =
+  | { check: true; drift: string[]; notes: string[] }
+  | { check: false; changes: string[]; notes: string[] };
+
+/** What a section produced before an operation failed, reported with the failure instead of vanishing; `landed` counts accepted requests, which the lines cannot stand in for, since a change thunk can fail after its request landed. */
+interface Produced {
+  readonly notes: readonly string[];
+  readonly changes: readonly string[];
+  readonly landed: number;
+  readonly unattempted: readonly string[];
+}
+
+/** A section's plan and execution as a value, beside what it produced on the way. */
+interface SectionStep {
+  readonly step: Result<Outcome, SectionFailure>;
+  readonly produced: Produced;
+}
+
+/** What the section loop shares across one repository; `tools` is null in check mode, which builds none. */
+interface SectionRun {
+  readonly api: GitHubClient;
+  readonly repo: RepoRef;
+  readonly io: Io;
+  readonly opts: RepoRunOptions;
+  readonly tools: ExecTools | null;
+}
+
+/** A failure the on-missing-permission policy classifies. */
+type Denied = Extract<SectionFailure, { kind: "permission-denied" }>;
+
 /**
- * Top-level shape validation for one settings document (the unknown-key
- * policy from run()): the ONE boundary that turns a raw parsed document into
- * a ValidatedSettings the engine will accept. Returns the branded document,
- * or an error message (caller fails the run or the repo); the
- * sections-allowlist case downgrades to a warning. `sourceLabel` names the
- * file the message points at.
+ * The ONE boundary that turns a raw parsed document into the ValidatedSettings the engine accepts. Unknown top-level
+ * keys are errors, except outside a non-empty `sections` allowlist, where they downgrade to a warning; an unknown
+ * underscore key is an error under every allowlist, since the underscore names this action's directives and nothing else.
+ * The branded document carries every undeclared policy explicit (resolveUndeclaredPolicies), so a planner reads one
+ * off its wrapper and never derives it; a rendered document arrives resolved already and passes through unchanged.
  */
 export function validateSettingsDoc(
   settings: unknown,
   sourceLabel: string,
-  onlySections: ReadonlySet<SectionKey>,
+  sections: SectionSelection,
   io: Io,
-): { settings: ValidatedSettings } | { error: string } {
-  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
-    return {
-      error: `${sourceLabel} must be a YAML mapping of section names to settings, but its top level parsed as ${Array.isArray(settings) ? "a list" : `a ${settings === null ? "null" : typeof settings}`}. Rewrite the top level as "section: ..." keys`,
-    };
-  }
-  // Only a PLAIN mapping may pass: an explicit YAML tag (!!timestamp, !!set,
-  // !!binary) parses to a Date/Set/Uint8Array, which is an object with no
-  // meaningful keys - branding it valid would turn the document into a
-  // silent green no-op (and the merge's own plain-object guard would
-  // otherwise be the only thing standing between it and the defaults). The
-  // same prototype rule requirePlainMapping applies to section values.
-  const proto = Object.getPrototypeOf(settings);
-  if (proto !== Object.prototype && proto !== null) {
-    return {
-      error: `${sourceLabel} must be a plain YAML mapping of section names to settings, but its top level parsed as another type (a YAML-tagged value like !!timestamp parses to a Date). Rewrite the top level as "section: ..." keys`,
-    };
-  }
-  const knownSections = new Set<string>(SECTION_KEYS);
-  // The allowlist holds SectionKeys, but the DOCUMENT's unknown keys are
-  // arbitrary strings; the widened view keeps the lookup honest without a
-  // cast per key.
-  const allowed: ReadonlySet<string> = onlySections;
-  // A misspelled section silently doing nothing would violate the loud-
-  // failure promise; unknown top-level keys are hard errors (prefix custom
-  // keys with underscore to keep private notes in the file).
-  const unknownKeys = Object.keys(settings).filter(
-    (key) => !knownSections.has(key) && !key.startsWith("_"),
-  );
-  if (unknownKeys.length > 0) {
-    if (onlySections.size === 0 || unknownKeys.some((key) => allowed.has(key))) {
-      return {
-        error: `unknown top-level section(s) in ${sourceLabel}: ${unknownKeys.join(", ")} (known: ${SECTION_KEYS.join(", ")}). Fix the typo, or prefix private keys with "_", or set the "sections" input to limit processing`,
-      };
-    }
-    // A `sections` allowlist lets an older action version coexist with a
-    // config written for a newer one: unknown keys OUTSIDE the allowlist
-    // are warnings, not errors.
-    io.annotate(
-      "warning",
-      `ignoring unknown top-level section(s) outside the "sections" allowlist: ${unknownKeys.join(", ")}. Upgrade the action to a version that knows them, or remove them from ${sourceLabel}`,
+  options: ValidateOptions = {},
+): Result<ValidatedSettings, SettingsProblem> {
+  if (!isPlainObject(settings)) {
+    const shape = nonMappingShape(settings);
+    // A YAML tag (!!timestamp, !!set, !!binary) parses to a Date, Set, or Uint8Array: an object with no meaningful
+    // keys, which branded valid would turn the document into a silent green no-op.
+    return err(
+      shape === null
+        ? { code: "settings-not-plain-mapping", source: sourceLabel }
+        : { code: "settings-not-mapping", source: sourceLabel, shape },
     );
   }
-  const malformed = validateSectionShapes(settings as Record<string, unknown>, sourceLabel);
-  if (malformed !== null) {
-    return { error: malformed };
+  const knownSections = new Set<string>(SECTION_KEYS);
+  const directives = new Set<string>(DOCUMENT_DIRECTIVE_KEYS);
+  const allowed: ReadonlySet<string> = sections.only;
+  // A misspelled section silently doing nothing would break the loud-failure promise, and so would a misspelled
+  // directive: `_layerin: replace` dropped as a private note would merge a layer the author meant to replace.
+  const strangers = Object.keys(settings).filter(
+    (key) => !knownSections.has(key) && !directives.has(key),
+  );
+  // Every document problem is collected into one list, so one run names every fix: the strange keys first, then
+  // what each section's shape found.
+  const issues: string[] = [];
+  const unknownDirectives = strangers.filter((key) => key.startsWith("_"));
+  if (unknownDirectives.length > 0) {
+    issues.push(unknownDirectivesIssue(unknownDirectives));
   }
-  // The one place the brand is minted: everything above proved the document
-  // is a mapping of known (or allowlist-tolerated/underscored) sections
-  // whose declared values pass their section shapes.
-  return { settings: settings as ValidatedSettings };
+  const directive = (settings as Record<string, unknown>)._undeclared;
+  const policy = UNDECLARED_POLICIES.find((value) => value === directive);
+  if (directive !== undefined && policy === undefined) {
+    issues.push(badDirectiveIssue(directive, UNDECLARED_POLICIES));
+  }
+  const unknownKeys = strangers.filter((key) => !key.startsWith("_"));
+  if (unknownKeys.length > 0) {
+    if (allowed.size === 0 || unknownKeys.some((key) => allowed.has(key))) {
+      issues.push(unknownSectionsIssue(unknownKeys, SECTION_KEYS));
+    } else {
+      // A `sections` allowlist lets an older action version coexist with a config written for a newer one.
+      const them = agree(unknownKeys.length, "it", "them");
+      io.annotate(
+        "warning",
+        `ignoring unknown top-level ${agree(unknownKeys.length, "section", "sections")} outside the "sections" allowlist: ${unknownKeys.join(", ")}. ` +
+          `Upgrade the action to a version that knows ${them}, or remove ${them} from ${sourceLabel}`,
+      );
+    }
+  }
+  // `_remove: true` drops a LOWER layer's entry; this document is nobody's higher layer (a layer of a fold arrives as
+  // its standalone view, removals already gone). Left to the shapes, an open entry shape would pass the marker to
+  // GitHub as a field. The shapes judge the rest, as the fold's per-layer validation does: a removal carries only its
+  // key, so judged as written it would fail every other required field, and a closed shape would name the marker again.
+  const removals = separateRemovals(settings);
+  issues.push(...removals.sites.map(singleDocumentRemovalIssue));
+  const shapes = validateSectionShapes(
+    (removals.sites.length === 0 ? settings : removals.rest) as Record<string, unknown>,
+    sourceLabel,
+    options.secretSource ?? "operator",
+  );
+  if (shapes.isErr()) {
+    issues.push(...shapes.error.issues.map(removals.asWritten));
+  }
+  if (issues.length > 0) {
+    return err({ code: "settings-malformed-sections", source: sourceLabel, issues });
+  }
+  // Only a document that runs is warned: in a refused one a closed shape may have named the marker itself.
+  // COMPAT(v4): a single document whose top-level _layering is outside its values still runs, under a warning; delete the warning and refuse the value as _undeclared's is refused above
+  // COMPAT(v4): a _remove on an entry no list keys still runs and passes through as a field, under a warning; delete the warning and refuse each path with the removal sites above
+  unreadDirectiveNotes(sourceLabel, {
+    layering: (settings as Record<string, unknown>)._layering,
+    unkeyed: removals.unkeyed,
+    asWritten: options.asWritten,
+  }).forEach((note) => {
+    io.annotate("warning", note);
+  });
+  return shapes.map((parsed) => mintValidatedSettings(parsed, policy ?? options.undeclared));
 }
 
 /**
- * Thrown by readOnlyClient when a section handler attempts a mutation in a
- * read-only phase. A dedicated class because the preflight barrier must NOT
- * swallow it like an ordinary probe error: an ordinary error resurfaces on
- * the apply pass with full context, but a check-mode write is legitimate-
- * looking under apply, so swallowing it here would hide the bug forever.
+ * The one cast to ValidatedSettings, fed only a document validate.ts proved plain and shape-valid; the brand on the
+ * parameter is what keeps a raw SettingsFile out. validateSectionShapes copies the sections alone, so the directive
+ * validateSettingsDoc admitted is passed in, never re-read.
  */
-class ReadOnlyViolation extends Error {}
-
-/**
- * A GithubClient that refuses every mutation: non-GET REST requests and
- * GraphQL writes both throw ReadOnlyViolation, reads pass through to `api`
- * untouched. The belt over the check-is-read-only convention, worn in BOTH
- * read-only phases: the preflight barrier's probes, and the whole of check
- * mode (runForRepo wraps the context client), so a handler that (wrongly)
- * mutated under check cannot touch the repo. Exported so the refusal is
- * directly testable.
- */
-export function readOnlyClient(api: GithubClient): GithubClient {
-  return {
-    tryRequest(method, path, payload, options) {
-      if (method !== "GET") {
-        throw new ReadOnlyViolation(
-          `${method} ${path} was attempted in check mode, but section handlers must be read-only in check mode; this is a bug in the section handler`,
-        );
-      }
-      return api.tryRequest(method, path, payload, options);
-    },
-    tryGraphql(op, variables, slug) {
-      if (op.kind !== "read") {
-        throw new ReadOnlyViolation(
-          `GRAPHQL ${op.name} (a ${op.kind} operation) was attempted in check mode, but section handlers must be read-only in check mode; this is a bug in the section handler`,
-        );
-      }
-      return api.tryGraphql(op, variables, slug);
-    },
-  };
+function mintValidatedSettings(
+  proved: ProvedPlain<SettingsFile>,
+  policy: UndeclaredPolicy | undefined,
+): ValidatedSettings {
+  const resolved: Record<string, unknown> = { ...proved };
+  resolveUndeclaredPolicies(resolved, policy);
+  return resolved as ValidatedSettings;
 }
 
-/**
- * Probe every active section read-only and collect the permission denials
- * as "key: detail" lines. Empty means every section is accessible. The
- * probe context is built HERE, on the check arm of SectionContext: the
- * preflight runs before the apply context (and its resolver) can exist, and
- * the arm's `resolveSecret?: never` makes handing the probe a resolver
- * uncompilable. Exported with the injectable `active` list so the
- * ReadOnlyViolation rethrow is directly testable against a synthetic
- * section.
- */
+/** A non-mapping document's top level in typeof terms; null for a non-plain object, which has its own problem code. */
+function nonMappingShape(value: unknown): TopLevelShape | null {
+  if (Array.isArray(value)) {
+    return "list";
+  }
+  if (value === null) {
+    return "null";
+  }
+  const kind = typeof value;
+  return kind === "object" ? null : kind;
+}
+
+/** A plan section has no write capability, so planning IS the read-only probe; `active` is injectable for tests. */
 export async function preflightProbe(
-  api: GithubClient,
+  api: GitHubClient,
   repo: RepoRef,
   active: typeof SECTIONS,
-  settings: SettingsFile,
+  settings: ValidatedSettings,
 ): Promise<string[]> {
-  const probeCtx: SectionContext = {
-    api: readOnlyClient(api),
-    repo,
-    check: true,
-  };
   const denied: string[] = [];
   for (const section of active) {
     const declared = settings[section.key];
     if (declared === undefined) {
-      // `active` is filtered to declared sections, so this can only fire on
-      // a caller bug (the parameter is injectable for tests); probing
-      // nothing silently would make such a test pass vacuously.
+      // `active` is filtered to declared sections; probing nothing silently would let an injected test list pass vacuously.
       throw new Error(
         `BUG: preflightProbe was given section "${section.key}" but the settings document does not declare it; the active list must be filtered to declared sections`,
       );
     }
-    try {
-      await section.run(probeCtx, declared);
-    } catch (error) {
-      if (error instanceof PermissionDenied) {
-        denied.push(`${section.key}: ${error.detail}`);
-        continue;
-      }
-      if (error instanceof ReadOnlyViolation) {
-        // A write attempt during the read-only probe is a section-handler
-        // bug the APPLY pass can never resurface (the same write is
-        // legitimate there), so it must fail the run loudly instead of
-        // being ignored like an ordinary probe error.
-        throw new Error(`preflight: ${section.key}: ${error.message}`);
-      }
-      // Other non-permission preflight errors are ignored here; the apply
-      // pass will surface them with full context.
+    // A client throw (an unmarked request's transport error) is not a denial; like every other preflight failure it
+    // is left for the section loop, which surfaces it with full context.
+    const planned = await section
+      .plan(planContext(section, api, repo), declared)
+      .catch((error: unknown) => err(thrown(error)));
+    if (planned.isErr() && planned.error.kind === "permission-denied") {
+      denied.push(`${section.key}: ${planned.error.detail}`);
     }
   }
   return denied;
 }
 
-/** Run the full section pipeline against one repository. */
+/** The ONE statement of what runs: the preflight filter and the section loop both read it, so they can never disagree. */
+function dispositionOf(opts: RepoRunOptions, key: SectionKey): "absent" | "excluded" | "active" {
+  if (opts.settings[key] === undefined) {
+    return "absent";
+  }
+  if (opts.sections.only.size > 0 && !opts.sections.only.has(key)) {
+    return "excluded";
+  }
+  return "active";
+}
+
+/** The failed rows for secret references the environment could not resolve, each error annotated under its section. */
+function secretFailure(
+  io: Io,
+  slug: string,
+  errorsBySection: ReadonlyMap<SectionKey, string[]>,
+): RepoRunResult {
+  const outcomes: SectionOutcome[] = [];
+  for (const [key, errors] of errorsBySection) {
+    for (const message of errors) {
+      io.annotate("error", `${key}: ${message}`);
+    }
+    outcomes.push({ key, status: "failed", detail: errors });
+  }
+  return { repo: slug, result: "failed", outcomes, preflightDenied: [] };
+}
+
+/** The referenced variable names by the section declaring them. */
+function referencesBySection(
+  references: readonly SectionSecretReference[],
+): Map<SectionKey, string[]> {
+  const bySection = new Map<SectionKey, string[]>();
+  for (const { section, name } of references) {
+    const list = bySection.get(section) ?? [];
+    list.push(name);
+    bySection.set(section, list);
+  }
+  return bySection;
+}
+
+/** The resolver the operations read plaintexts through; a reference it never met is a bug, since every declared one was resolved up front. */
+function secretResolver(resolved: Readonly<Record<string, string>>): ExecTools {
+  return {
+    resolveSecret: (reference: string): string => {
+      const plaintext = reference.startsWith("$") ? resolved[reference.slice(1)] : undefined;
+      if (plaintext === undefined) {
+        throw new Error(
+          `BUG: secret reference ${reference} was not resolved up front; the engine resolves every declared secret value before any section runs`,
+        );
+      }
+      return plaintext;
+    },
+  };
+}
+
+/**
+ * Apply resolves EVERY secret reference after the read-only preflight and before the first mutation, and masks each
+ * plaintext before the resolver exists; the errors come back by section. An empty map proves no legitimate lookup exists.
+ */
+function resolveTools(
+  references: readonly SectionSecretReference[],
+  secretEnv: Record<string, string | undefined> | undefined,
+  io: Io,
+): Result<ExecTools, Map<SectionKey, string[]>> {
+  const resolved: Record<string, string> = {};
+  if (references.length > 0) {
+    const env = secretEnv ?? process.env;
+    const resolutionErrors = new Map<SectionKey, string[]>();
+    const mask = new Set<string>();
+    for (const [key, names] of referencesBySection(references)) {
+      const resolution = resolveSecretRefs(names, env);
+      if (resolution.isErr()) {
+        resolutionErrors.set(key, resolution.error);
+        continue;
+      }
+      Object.assign(resolved, resolution.value.values);
+      for (const plaintext of resolution.value.mask) {
+        mask.add(plaintext);
+      }
+    }
+
+    if (resolutionErrors.size > 0) {
+      return err(resolutionErrors);
+    }
+
+    for (const plaintext of mask) {
+      io.mask(plaintext);
+    }
+  }
+
+  return ok(secretResolver(resolved));
+}
+
+/**
+ * One section's plan and, in apply, its execution, each ending in a value; the catch is for what still throws (the
+ * client's own transport error on an unmarked request, a BUG invariant), reported like any other failure.
+ */
+async function runSection(
+  run: SectionRun,
+  section: (typeof SECTIONS)[number],
+): Promise<SectionStep> {
+  const desired = run.opts.settings[section.key];
+  if (desired === undefined) {
+    // dispositionOf() classified this section active, which requires a declared value; planning on undefined would
+    // break plan()'s ValidatedInput contract.
+    throw new Error(
+      `BUG: section "${section.key}" was classified active but the settings document does not declare it`,
+    );
+  }
+
+  let produced: Produced = { notes: [], changes: [], landed: 0, unattempted: [] };
+  try {
+    const planned = await section.plan(planContext(section, run.api, run.repo), desired);
+    if (planned.isErr()) {
+      return { step: err(planned.error), produced };
+    }
+
+    const plan = planned.value;
+    if (run.tools === null) {
+      return {
+        step: ok({ check: true, drift: planDrift(plan), notes: planCheckNotes(plan) }),
+        produced,
+      };
+    }
+
+    const execution = await executePlan(plan, section, run.api, run.repo, run.tools);
+    const notes = [...plan.notes, ...plan.drift, ...execution.notes];
+    produced = {
+      notes,
+      changes: execution.changes,
+      landed: execution.landed,
+      unattempted: execution.status === "failed" ? execution.unattempted : [],
+    };
+    if (execution.status === "failed") {
+      return { step: err(execution.failure), produced };
+    }
+
+    return { step: ok({ check: false, changes: [...execution.changes], notes }), produced };
+  } catch (error) {
+    return { step: err(thrown(error)), produced };
+  }
+}
+
+/** A section's line under its key, prefixed once: a section's own lines already lead with the key (`teams: ...`, `repository.enable_git_lfs: ...`, `environments[prod]: ...`). */
+export function underKey(key: SectionKey, line: string): string {
+  const own = line.startsWith(key) && /^[:.[]/.test(line.slice(key.length));
+  return own ? line : `${key}: ${line}`;
+}
+
+/**
+ * What the stop at a failed operation cost, said after the failure: the count as a warning, each operation the plan
+ * still held as a log line, and those lines as the rows they add. The stop itself stays, since a later operation can
+ * depend on the one that failed.
+ */
+function reportUnattempted(io: Io, key: SectionKey, unattempted: readonly string[]): string[] {
+  const count = unattempted.length;
+  if (count === 0) {
+    return [];
+  }
+
+  io.annotate(
+    "warning",
+    `${key}: ${countNoun(count, "operation", "operations")} after this failure ${agree(count, "was", "were")} not attempted; re-run once it is fixed`,
+  );
+  const rows = unattempted.map((name) => `not attempted - ${name}`);
+  for (const row of rows) {
+    io.log(`${key}: ${row}`);
+  }
+  return rows;
+}
+
+/** Why a denial fails the run whatever the policy: a request landed, or the section is required. */
+function denialWhy(landed: number, required: boolean): string {
+  if (landed > 0) {
+    return ` (${countNoun(landed, "request", "requests")} landed before the denial, so this fails the run whatever the on-missing-permission policy)`;
+  }
+  if (required) {
+    return " (listed in required-sections, so this fails the run)";
+  }
+  return "";
+}
+
+/**
+ * A denied section: skipped under warn when nothing landed and the section is not required, else failed, the line
+ * saying why the policy did not spare it. A skip covers every operation of the section, so it lists none unattempted.
+ */
+function deniedOutcome(
+  run: SectionRun,
+  key: SectionKey,
+  failure: Denied,
+  { landed, unattempted }: Produced,
+  before: readonly string[],
+): SectionOutcome {
+  const required = run.opts.sections.required.has(key);
+  // A denial after some operations landed is a partial mutation, never a skip: the warn policy applies only when nothing was written.
+  if (run.opts.onMissingPermission === "warn" && !required && landed === 0) {
+    run.io.annotate("warning", `${key}: skipped - ${failure.detail}`);
+    return {
+      key,
+      status: "skipped",
+      detail: [...before, failure.detail],
+      httpStatus: failure.status,
+    };
+  }
+
+  const applied = landed > 0 ? "partially applied" : "not applied";
+  run.io.annotate("error", `${key}: ${applied}${denialWhy(landed, required)} - ${failure.detail}`);
+  const after = reportUnattempted(run.io, key, unattempted);
+  return {
+    key,
+    status: "failed",
+    detail: [...before, failure.detail, ...after],
+    httpStatus: failure.status,
+  };
+}
+
+/** A section that failed: what it produced first (its notes and change lines), then the failure as its row, then what the failure left unattempted. */
+function failedOutcome(
+  run: SectionRun,
+  key: SectionKey,
+  failure: SectionFailure,
+  produced: Produced,
+): SectionOutcome {
+  for (const note of produced.notes) {
+    run.io.annotate("notice", underKey(key, note));
+  }
+  for (const line of produced.changes) {
+    run.io.log(underKey(key, line));
+  }
+
+  const before = [...produced.notes, ...produced.changes];
+  if (failure.kind === "permission-denied") {
+    return deniedOutcome(run, key, failure, produced, before);
+  }
+
+  // failureFor() messages already carry section, cause, and fix, and a refusal leads with its entry; anything else gets
+  // the section prefixed. A landed request is a real mutation with or without its line, so say so.
+  const prefixed = underKey(key, failure.message);
+  const annotated =
+    produced.landed > 0
+      ? `${prefixed} (${countNoun(produced.landed, "request", "requests")} landed before this failure, so the repository is partially applied)`
+      : prefixed;
+  run.io.annotate("error", annotated);
+  const after = reportUnattempted(run.io, key, produced.unattempted);
+  return { key, status: "failed", detail: [...before, annotated, ...after] };
+}
+
+/** A section that changed nothing but left notes (a tolerated 409, a personal-account skip) is NOT "already in the desired state"; the notes are shown instead of claiming no changes were needed. */
+function appliedDetail(changes: string[], notes: string[]): string[] {
+  if (changes.length > 0) {
+    return changes;
+  }
+  if (notes.length > 0) {
+    return notes;
+  }
+  return ["no changes needed"];
+}
+
+/** A section that ran: its notes, then its drift lines (check) or change lines (apply) as its row. */
+function ranOutcome(io: Io, key: SectionKey, outcome: Outcome): SectionOutcome {
+  for (const note of outcome.notes) {
+    io.annotate("notice", underKey(key, note));
+  }
+
+  if (outcome.check) {
+    if (outcome.drift.length === 0) {
+      return { key, status: "clean", detail: outcome.notes };
+    }
+    for (const line of outcome.drift) {
+      io.log(`drift: ${line}`);
+    }
+    return { key, status: "drift", detail: outcome.drift };
+  }
+
+  for (const line of outcome.changes) {
+    io.log(underKey(key, line));
+  }
+  return { key, status: "applied", detail: appliedDetail(outcome.changes, outcome.notes) };
+}
+
+/** The repository's result from its rows: a failure outranks everything, then drift (check only) or a skipped section, else the mode's healthy word. */
+function repoResult(outcomes: readonly SectionOutcome[], check: boolean): RepoResult {
+  const has = (status: SectionOutcome["status"]): boolean =>
+    outcomes.some((outcome) => outcome.status === status);
+  if (has("failed")) {
+    return "failed";
+  }
+  if (check && has("drift")) {
+    return "drift";
+  }
+  if (has("skipped")) {
+    return "partial";
+  }
+  return check ? "clean" : "applied";
+}
+
 export async function runForRepo(
-  api: GithubClient,
+  api: GitHubClient,
   opts: RepoRunOptions,
   io: Io,
 ): Promise<RepoRunResult> {
   const check = opts.mode === "check";
   const repo = opts.repo;
   const settings = opts.settings;
+  const active = SECTIONS.filter((section) => dispositionOf(opts, section.key) === "active");
 
-  // The ONE statement of what runs: a section is absent (not declared),
-  // excluded (declared but outside a non-empty `sections` allowlist), or
-  // active. The preflight filter and the section loop below both read this,
-  // so the two can never disagree about which sections are live.
-  const disposition = (key: SectionKey): "absent" | "excluded" | "active" => {
-    if (settings[key] === undefined) {
-      return "absent"; // declared-keys-only: absent section = untouched
-    }
-    if (opts.onlySections.size > 0 && !opts.onlySections.has(key)) {
-      return "excluded";
-    }
-    return "active";
-  };
-  const active = SECTIONS.filter((section) => disposition(section.key) === "active");
+  // Validation judged every secret value's syntax and provenance, in the excluded sections too, so what is collected
+  // here is the ACTIVE sections' references, for apply to resolve; check mode reads no environment.
+  const secretReferences = collectSecretReferences(settings, active);
 
-  // Secret references, phase (a): collect every declared secret-field value
-  // from the ACTIVE sections (a section excluded by `sections` never runs, so
-  // its references must not fail the run) and validate syntax and provenance
-  // in BOTH modes, before the preflight barrier. No environment is read here:
-  // check mode and preflight see syntax only.
-  const secretValues = collectSecretValues(
-    settings,
-    active,
-    opts.secretSource ?? (() => "operator"),
-  );
-  const secretFailure = (errorsBySection: Map<SectionKey, string[]>): RepoRunResult => {
-    const outcomes: SectionOutcome[] = [];
-    for (const [key, errors] of errorsBySection) {
-      for (const message of errors) {
-        io.annotate("error", `${key}: ${message}`);
-      }
-      outcomes.push({ key, status: "failed", detail: errors });
-    }
-    return {
-      repo: opts.repo.slug,
-      result: "failed",
-      outcomes,
-      preflightDenied: [],
-    };
-  };
-  const pushError = (map: Map<SectionKey, string[]>, key: SectionKey, message: string): void => {
-    const list = map.get(key) ?? [];
-    list.push(message);
-    map.set(key, list);
-  };
-  const syntaxErrors = new Map<SectionKey, string[]>();
-  for (const { section, value, source, label } of secretValues) {
-    const checked = validateSecretRef(value, source, label);
-    if (!checked.ok) {
-      pushError(syntaxErrors, section, checked.error);
-    }
-  }
-  if (syntaxErrors.size > 0) {
-    return secretFailure(syntaxErrors);
-  }
-
-  // Preflight barrier: the API has no transactions, so a mid-apply
-  // permission failure would leave settings half-applied. Under the strict
-  // policy, probe every declared section read-only FIRST and refuse to
-  // write anything when any of them is inaccessible. (A token with read
-  // but not write access can still fail mid-apply; the engine is
-  // idempotent, so re-running after fixing the token converges.)
+  // The API has no transactions, so a mid-apply permission failure would leave settings half-applied: under the strict
+  // policy every active section is probed read-only FIRST. A token with read but not write access can still fail
+  // mid-apply; the engine is idempotent, so re-running after fixing the token converges.
   if (!check && opts.onMissingPermission === "fail") {
     const denied = await preflightProbe(api, repo, active, settings);
     if (denied.length > 0) {
       for (const line of denied) {
         io.annotate("error", `preflight: ${line}`);
       }
-      return {
-        repo: opts.repo.slug,
-        result: "failed",
-        outcomes: [],
-        preflightDenied: denied,
-      };
+      return { repo: repo.slug, result: "failed", outcomes: [], preflightDenied: denied };
     }
   }
 
-  // Secret references, phase (b), apply mode only: resolve EVERY reference
-  // up front - after the preflight barrier (which is read-only and needs no
-  // secrets) and before the first mutation of ANY section, so an unset or
-  // empty variable fails the repository cleanly with zero writes. Every
-  // resolved plaintext is registered with output masking BEFORE the resolver
-  // exists, so no handler can use a value the masker has not seen. The two
-  // context arms are constructed here, one per mode: the check arm cannot
-  // carry a resolver (its type forbids one), and the apply arm ALWAYS does -
-  // over an empty map when nothing was declared, where any lookup hits the
-  // BUG throw below (collectSecretValues read the same settings the handlers
-  // get, so an empty collection proves no legitimate call exists).
-  let runCtx: SectionContext;
-  if (check) {
-    // Check mode is a read-only phase end to end, so the context client
-    // itself refuses mutations - the same belt the preflight probe wears.
-    runCtx = { api: readOnlyClient(api), repo, check: true };
-  } else {
-    const resolved: Record<string, string> = {};
-    if (secretValues.length > 0) {
-      const env = opts.secretEnv ?? process.env;
-      const bySection = new Map<SectionKey, SectionSecretValue[]>();
-      for (const value of secretValues) {
-        const list = bySection.get(value.section) ?? [];
-        list.push(value);
-        bySection.set(value.section, list);
-      }
-      const resolutionErrors = new Map<SectionKey, string[]>();
-      const mask = new Set<string>();
-      for (const [key, values] of bySection) {
-        const resolution = resolveSecretRefs(values, env);
-        if (!resolution.ok) {
-          resolutionErrors.set(key, resolution.errors);
-          continue;
-        }
-        Object.assign(resolved, resolution.values);
-        for (const plaintext of resolution.mask) {
-          mask.add(plaintext);
-        }
-      }
-      if (resolutionErrors.size > 0) {
-        return secretFailure(resolutionErrors);
-      }
-      for (const plaintext of mask) {
-        io.mask(plaintext);
-      }
+  let tools: ExecTools | null = null;
+  if (!check) {
+    const resolved = resolveTools(secretReferences, opts.secretEnv, io);
+    if (resolved.isErr()) {
+      return secretFailure(io, repo.slug, resolved.error);
     }
-    runCtx = {
-      api,
-      repo,
-      check: false,
-      resolveSecret: (reference: string): string => {
-        const plaintext = reference.startsWith("$") ? resolved[reference.slice(1)] : undefined;
-        if (plaintext === undefined) {
-          throw new Error(
-            `BUG: secret reference ${reference} was not resolved up front; the engine resolves every declared secret value before any section runs`,
-          );
-        }
-        return plaintext;
-      },
-    };
+    tools = resolved.value;
   }
 
+  const run: SectionRun = { api, repo, io, opts, tools };
   const outcomes: SectionOutcome[] = [];
-  let failed = false;
-  let partial = false;
-  let drifted = false;
-
   for (const section of SECTIONS) {
-    switch (disposition(section.key)) {
+    switch (dispositionOf(opts, section.key)) {
       case "absent":
         continue;
       case "excluded":
-        outcomes.push({ key: section.key, status: "excluded", detail: ["excluded by `sections`"] });
+        outcomes.push({
+          key: section.key,
+          status: "excluded",
+          detail: ['excluded by the "sections" input'],
+        });
         continue;
       case "active":
         break;
     }
-    const desired = settings[section.key];
-    if (desired === undefined) {
-      // disposition() already classified this section "active", which
-      // requires a declared value; reaching here is an engine bug, and
-      // probing on undefined would violate run()'s SectionInput contract.
-      throw new Error(
-        `BUG: section "${section.key}" was classified active but the settings document does not declare it`,
-      );
-    }
-    let result: SectionResult;
-    try {
-      result = await section.run(runCtx, desired);
-      if (result.check !== check) {
-        // run()'s signature cannot correlate its return arm with the context
-        // arm without forcing a cast into every handler, so the correlation
-        // (beginRun copies ctx.check) is asserted once here at the only
-        // consumer - a cross-mode result must fail loudly, not steer the
-        // narrowing below into the wrong branch.
-        throw new Error(
-          `BUG: section returned ${result.check ? "a check" : "an apply"} result in ${check ? "check" : "apply"} mode; handlers must build their result via beginRun(ctx)`,
-        );
-      }
-    } catch (error) {
-      if (error instanceof PermissionDenied) {
-        const required = opts.requiredSections.has(section.key);
-        if (opts.onMissingPermission === "warn" && !required) {
-          io.annotate("warning", `${section.key}: skipped - ${error.detail}`);
-          outcomes.push({
-            key: section.key,
-            status: "skipped",
-            detail: [error.detail],
-            httpStatus: error.status,
-          });
-          partial = true;
-          continue;
-        }
-        io.annotate(
-          "error",
-          `${section.key}: not applied${required ? " (listed in required-sections, so this fails the run)" : ""} - ${error.detail}`,
-        );
-        outcomes.push({
-          key: section.key,
-          status: "failed",
-          detail: [error.detail],
-          httpStatus: error.status,
-        });
-        failed = true;
-        continue;
-      }
-      // throwFor()-raised errors already carry section, cause, and fix;
-      // prefix anything else so the failing section is still named.
-      const message = error instanceof Error ? error.message : String(error);
-      const annotated = message.startsWith(`${section.key}:`)
-        ? message
-        : `${section.key}: ${message}`;
-      io.annotate("error", annotated);
-      outcomes.push({ key: section.key, status: "failed", detail: [annotated] });
-      failed = true;
+
+    const { step, produced } = await runSection(run, section);
+    if (step.isErr()) {
+      outcomes.push(failedOutcome(run, section.key, step.error, produced));
       continue;
     }
-    for (const note of result.notes) {
-      io.annotate("notice", `${section.key}: ${note}`);
-    }
-    // Narrowing on the RESULT's own discriminant (which mirrors the context
-    // beginRun built it from) is what lets each branch read only the list
-    // its mode can carry: a check-mode result has no changes to misreport.
-    if (result.check) {
-      if (result.drift.length > 0) {
-        drifted = true;
-        for (const line of result.drift) {
-          io.log(`drift: ${line}`);
-        }
-        outcomes.push({ key: section.key, status: "drift", detail: result.drift });
-      } else {
-        outcomes.push({ key: section.key, status: "clean", detail: result.notes });
-      }
-    } else {
-      for (const line of result.changes) {
-        io.log(`${section.key}: ${line}`);
-      }
-      outcomes.push({
-        key: section.key,
-        status: "applied",
-        // A section that changed nothing but left notes (a tolerated 409, a
-        // personal-account skip) is NOT "already in the desired state"; show
-        // the notes instead of claiming no changes were needed.
-        detail:
-          result.changes.length > 0
-            ? result.changes
-            : result.notes.length > 0
-              ? result.notes
-              : ["no changes needed"],
-      });
-    }
+    outcomes.push(ranOutcome(io, section.key, step.value));
   }
 
-  const result: RepoResult = failed
-    ? "failed"
-    : check
-      ? drifted
-        ? "drift"
-        : partial
-          ? "partial"
-          : "clean"
-      : partial
-        ? "partial"
-        : "applied";
-
-  return {
-    repo: opts.repo.slug,
-    result,
-    outcomes,
-    preflightDenied: [],
-  };
-}
-
-/** Aggregate result across targets: the worst outcome wins. */
-export function worstOf(results: Array<{ result: RepoResult }>, check: boolean): RepoResult {
-  for (const rank of REPO_RESULTS) {
-    if (results.some((r) => r.result === rank)) {
-      return rank;
-    }
-  }
-  return check ? "clean" : "applied";
+  return { repo: repo.slug, result: repoResult(outcomes, check), outcomes, preflightDenied: [] };
 }

@@ -1,23 +1,18 @@
 /**
- * The GraphQL transport: tryGraphql's errors[]-inside-200 mapping (the
- * load-bearing difference from REST), its trace redaction (the slug rides in
- * the BODY, invisible to URL-based redaction), and its reuse of the shared
- * HTTP-level error classification.
+ * tryGraphql's load-bearing differences from REST: errors[] inside a 200, and the slug riding in the BODY, invisible to URL-based redaction.
  */
 
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import * as core from "@actions/core";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { GraphqlOp } from "../../src/github/api.js";
+import { DEFAULT_API_VERSION, GitHubApi } from "../../src/github/api.js";
 import {
-  GithubApi,
-  isPermissionError,
-  isRateLimitError,
+  classifyApiError,
   REDACTED_RESPONSE_WITHHELD,
-  registerRedactedSlug,
   SECRET_RESPONSE_WITHHELD,
-  unregisterRedactedSlug,
-} from "../../src/github/api.js";
-import { api, restoreFetch, stubFetch } from "./stub.js";
+} from "../../src/github/api-error.js";
+import { IMMEDIATE_SCHEDULER, TIMERS_SCHEDULER } from "../../src/github/scheduler.js";
+import { expectSealed } from "../io/leak-sweep.js";
+import { api, replaceFetch, restoreFetch, stubFetch, traceIo } from "./stub.js";
 
 afterEach(restoreFetch);
 
@@ -42,15 +37,6 @@ function graphql(body: unknown): Response {
   });
 }
 
-/** The core.debug capture from api.test.ts, for the trace assertions. */
-function captureDebug(): { lines: string[]; restore: () => void } {
-  const lines: string[] = [];
-  const spy = spyOn(core, "debug").mockImplementation((message?: string) => {
-    lines.push(String(message));
-  });
-  return { lines, restore: () => spy.mockRestore() };
-}
-
 describe("tryGraphql success and envelope", () => {
   test("a 200 with a data object resolves to that object", async () => {
     stubFetch([() => graphql({ data: { repository: { id: "R_1" } } })]);
@@ -60,12 +46,10 @@ describe("tryGraphql success and envelope", () => {
 
   test("the request carries query, operationName, and variables", async () => {
     let sent: Record<string, unknown> | undefined;
-    stubFetch([() => graphql({ data: {} })]);
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    replaceFetch(async (_input, init) => {
       sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return realFetch(input, init);
-    }) as unknown as typeof fetch;
+      return graphql({ data: {} });
+    });
     await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
     expect(sent).toEqual({
       query: READ_OP.query,
@@ -74,11 +58,13 @@ describe("tryGraphql success and envelope", () => {
     });
   });
 
-  test("a 200 with neither data nor errors throws the wire-contract error", async () => {
+  test("a 200 with neither data nor errors fails with the wire-contract line", async () => {
     stubFetch([() => graphql({ ok: true })]);
-    await expect(api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).rejects.toThrow(
-      /GRAPHQL RepoToggles returned a response carrying neither errors nor a data object/,
-    );
+    expect(await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).toEqual({
+      failed: expect.stringMatching(
+        /GRAPHQL RepoToggles returned a response carrying neither errors nor a data object/,
+      ),
+    });
   });
 });
 
@@ -86,38 +72,29 @@ describe("tryGraphql errors[] mapping", () => {
   const errorResponse = (type: string, message: string) =>
     graphql({ data: null, errors: [{ type, path: ["repository"], message }] });
 
-  test("NOT_FOUND maps to a 404 permission-classifiable error carrying its observed type", async () => {
-    stubFetch([() => errorResponse("NOT_FOUND", "Could not resolve to a Repository")]);
-    const result = await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
-    if (!("error" in result)) {
-      throw new Error("expected an error result");
-    }
-    expect(result.error.status).toBe(404);
-    expect(result.error.message).toContain("Could not resolve");
-    expect(result.error.graphqlTypes).toEqual(["NOT_FOUND"]);
-    expect(isPermissionError(result.error)).toBe(true);
-  });
-
-  test("FORBIDDEN and INSUFFICIENT_SCOPES map to 403", async () => {
-    for (const type of ["FORBIDDEN", "INSUFFICIENT_SCOPES"]) {
-      stubFetch([() => errorResponse(type, "nope")]);
+  const typeRows: Array<[type: string, status: number, rateLimited: true | undefined]> = [
+    ["NOT_FOUND", 404, undefined],
+    ["FORBIDDEN", 403, undefined],
+    ["INSUFFICIENT_SCOPES", 403, undefined],
+    ["RATE_LIMITED", 403, true],
+  ];
+  test.each(typeRows)(
+    "errors[].type %s maps to a %d error carrying its observed type",
+    async (type, status, rateLimited) => {
+      stubFetch([() => errorResponse(type, "Could not resolve to a Repository")]);
       const result = await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
-      expect("error" in result && result.error.status).toBe(403);
-      expect("error" in result && isPermissionError(result.error)).toBe(true);
-    }
-  });
-
-  test("RATE_LIMITED maps to 403 with the content-free rateLimited flag", async () => {
-    stubFetch([() => errorResponse("RATE_LIMITED", "API rate limit exceeded")]);
-    const result = await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
-    if (!("error" in result)) {
-      throw new Error("expected an error result");
-    }
-    expect(result.error.status).toBe(403);
-    expect(result.error.rateLimited).toBe(true);
-    expect(isRateLimitError(result.error)).toBe(true);
-    expect(isPermissionError(result.error)).toBe(false);
-  });
+      if (!("error" in result)) {
+        throw new Error("expected an error result");
+      }
+      expect(result.error.status).toBe(status);
+      expect(result.error.message).toBe("Could not resolve to a Repository");
+      expect(result.error.graphqlTypes).toEqual([type]);
+      expect(result.error.rateLimited).toBe(rateLimited);
+      expect(classifyApiError(result.error)).toBe(
+        rateLimited === true ? "rate-limit" : "permission",
+      );
+    },
+  );
 
   test("an unknown (or missing) type maps to 422 with joined messages", async () => {
     stubFetch([
@@ -136,10 +113,11 @@ describe("tryGraphql errors[] mapping", () => {
     }
     expect(result.error.status).toBe(422);
     expect(result.error.message).toBe("first problem; second problem");
-    expect(result.error.body).toContain("UNPROCESSABLE");
-    // A partially-typed response carries NO graphqlTypes: the untyped entry
-    // must make the whole response untolerable, not hide behind its typed
-    // sibling.
+    // The body is the errors[] array alone, never the whole envelope.
+    expect(result.error.body).toBe(
+      '[{"type":"UNPROCESSABLE","message":"first problem"},{"message":"second problem"}]',
+    );
+    // A partially-typed response carries NO graphqlTypes: the untyped entry must make the whole response untolerable.
     expect(result.error.graphqlTypes).toBeUndefined();
   });
 
@@ -163,58 +141,45 @@ describe("tryGraphql errors[] mapping", () => {
     expect(result.error.graphqlTypes).toEqual(["FORBIDDEN", "UNPROCESSABLE"]);
   });
 
-  test("a malformed errors value fails closed even beside valid-looking data", async () => {
-    // {data, errors: {...}} must never read as "no errors": treating the
-    // malformed errors as absent would turn a partial response into success.
-    // With the throttling plugin enabled, ITS graphql inspection trips over
-    // the non-array first and the transport catch fails closed; under the
-    // RETRY_BASE_MS knob (the e2e configuration) the plugin is off and OUR
-    // guard must carry the invariant alone - both paths are pinned.
-    stubFetch([
-      () => graphql({ data: { repository: { id: "R_1" } }, errors: { type: "NOT_FOUND" } }),
-    ]);
-    await expect(api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).rejects.toThrow(
-      /GRAPHQL RepoToggles/,
-    );
-    process.env.RETRY_BASE_MS = "1";
-    try {
-      const knobApi = new GithubApi("t", "https://api.test", "2022-11-28");
-      stubFetch([
-        () => graphql({ data: { repository: { id: "R_1" } }, errors: { type: "NOT_FOUND" } }),
-      ]);
-      await expect(knobApi.tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).rejects.toThrow(
-        /GRAPHQL RepoToggles returned a malformed errors value/,
-      );
-    } finally {
-      delete process.env.RETRY_BASE_MS;
-    }
-  });
+  // {data, errors: null} and {data, errors: []} must never read as "no errors": the contract makes errors, when present, a non-empty list. (An
+  // errors OBJECT trips the throttling plugin's own inspection first and never reaches this guard.)
+  test.each([
+    ["null", null],
+    ["an empty array", []],
+  ])(
+    "a malformed errors value (%s) fails closed even beside valid-looking data",
+    async (_shape, errors) => {
+      stubFetch([() => graphql({ data: { repository: { id: "R_1" } }, errors })]);
+      expect(await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).toEqual({
+        failed: expect.stringMatching(/GRAPHQL RepoToggles returned a malformed errors value/),
+      });
+    },
+  );
 
-  test("an empty errors array fails closed (present means non-empty)", async () => {
-    stubFetch([() => graphql({ data: { repository: { id: "R_1" } }, errors: [] })]);
-    await expect(api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).rejects.toThrow(
-      /GRAPHQL RepoToggles returned a malformed errors value/,
-    );
-  });
-
-  test("mixed types classify rate limit before permission before payload", async () => {
+  // The ladder reads the rate limit first: beside FORBIDDEN it must not read as a permission failure (the user would be told to fix their PAT),
+  // beside UNPROCESSABLE not as a bad payload.
+  test.each([
+    ["a permission error (FORBIDDEN)", { type: "FORBIDDEN", message: "denied" }],
+    ["a payload error (UNPROCESSABLE)", { type: "UNPROCESSABLE", message: "also broken" }],
+  ])("RATE_LIMITED mixed with %s still classifies as a rate limit", async (_name, sibling) => {
     stubFetch([
       () =>
         graphql({
           data: null,
-          errors: [
-            { type: "UNPROCESSABLE", message: "also broken" },
-            { type: "RATE_LIMITED", message: "slow down" },
-          ],
+          errors: [sibling, { type: "RATE_LIMITED", message: "slow down" }],
         }),
     ]);
     const result = await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
-    expect("error" in result && result.error.rateLimited).toBe(true);
+    if (!("error" in result)) {
+      throw new Error("expected an error result");
+    }
+    expect(result.error.status).toBe(403);
+    expect(result.error.rateLimited).toBe(true);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
   });
 
   test("partial data beside errors still fails closed", async () => {
-    // GraphQL can answer half the query; a section acting on the half would
-    // mis-diff, so ANY non-empty errors[] is an error result.
+    // GraphQL can answer half the query; a section acting on the half would mis-diff, so ANY non-empty errors[] is an error result.
     stubFetch([
       () =>
         graphql({
@@ -243,53 +208,46 @@ describe("tryGraphql errors[] mapping", () => {
 describe("tryGraphql tracing and redaction", () => {
   test("the trace names the operation and its variables", async () => {
     stubFetch([() => graphql({ data: {} })]);
-    const dbg = captureDebug();
-    try {
-      await api().tryGraphql(READ_OP, { owner: "o", repo: "publicrepo" }, "o/publicrepo");
-    } finally {
-      dbg.restore();
-    }
+    const dbg = traceIo();
+    await api(dbg.io).tryGraphql(READ_OP, { owner: "o", repo: "publicrepo" }, "o/publicrepo");
     const trace = dbg.lines.join("\n");
     expect(trace).toContain("GRAPHQL RepoToggles -> 200");
     expect(trace).toContain('variables: {"owner":"o","repo":"publicrepo"}');
   });
 
-  test("a registered slug collapses the WHOLE line (variables carry live state)", async () => {
-    registerRedactedSlug("o/secretrepo");
-    stubFetch([() => graphql({ data: {} })]);
-    const dbg = captureDebug();
-    try {
-      await api().tryGraphql(
-        READ_OP,
-        { owner: "o", repo: "secretrepo", pattern: "CANARY-live" },
-        "o/secretrepo",
-      );
-    } finally {
-      dbg.restore();
-      unregisterRedactedSlug("o/secretrepo");
+  /** The trace lines of one RepoToggles read, with `mask` registered first; no mask is the control of a leak sweep. */
+  async function tracedRead(
+    variables: Record<string, string>,
+    slug: string,
+    mask?: string,
+  ): Promise<string[]> {
+    const dbg = traceIo();
+    if (mask !== undefined) {
+      dbg.io.mask(mask);
     }
-    const trace = dbg.lines.join("\n");
-    expect(trace).toContain("<redacted>");
-    expect(trace).not.toContain("RepoToggles");
-    expect(trace).not.toContain("secretrepo");
-    expect(trace).not.toContain("CANARY-live");
+    stubFetch([() => graphql({ data: {} })]);
+    await api(dbg.io).tryGraphql(READ_OP, variables, slug);
+    return dbg.lines;
+  }
+
+  test("a masked slug collapses the WHOLE line (variables carry live state)", async () => {
+    const variables = { owner: "o", repo: "secretrepo", pattern: "CANARY-live" };
+    const lines = await tracedRead(variables, "o/secretrepo", "o/secretrepo");
+    // The client's line is the constant alone; the other lines are octokit's own timed chatter, so they are not pinned.
+    expect(lines).toContain("<redacted>");
+    const clear = await tracedRead(variables, "o/secretrepo");
+    expectSealed({ trace: lines.join("\n") }, { trace: clear.join("\n") }, [
+      "RepoToggles",
+      "secretrepo",
+      "CANARY-live",
+    ]);
   });
 
-  test("a registered slug inside the rendered line fails closed even when the slug param differs", async () => {
-    // The redactMessage backstop: the op addresses one repo but a DIFFERENT
-    // registered slug appears in the variables (a cross-repo value). The
-    // whole-line scan must still collapse it.
-    registerRedactedSlug("acme/private");
-    stubFetch([() => graphql({ data: {} })]);
-    const dbg = captureDebug();
-    try {
-      await api().tryGraphql(READ_OP, { owner: "o", repo: "r", source: "acme/private" }, "o/r");
-    } finally {
-      dbg.restore();
-      unregisterRedactedSlug("acme/private");
-    }
-    const trace = dbg.lines.join("\n");
-    expect(trace).not.toContain("acme/private");
+  test("a masked slug inside the rendered line fails closed even when the slug param differs", async () => {
+    const variables = { owner: "o", repo: "r", source: "acme/private" };
+    const lines = await tracedRead(variables, "o/r", "acme/private");
+    const clear = await tracedRead(variables, "o/r");
+    expectSealed({ trace: lines.join("\n") }, { trace: clear.join("\n") }, ["acme/private"]);
   });
 
   test("extensions.warnings surface through the trace, never as errors", async () => {
@@ -300,23 +258,18 @@ describe("tryGraphql tracing and redaction", () => {
           extensions: { warnings: [{ type: "DEPRECATION", message: "legacy node id" }] },
         }),
     ]);
-    const dbg = captureDebug();
-    let result: Awaited<ReturnType<ReturnType<typeof api>["tryGraphql"]>>;
-    try {
-      result = await api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
-    } finally {
-      dbg.restore();
-    }
-    expect("data" in result).toBe(true);
+    const dbg = traceIo();
+    const result = await api(dbg.io).tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r");
+    expect(result).toEqual({ data: { repository: { id: "R_1" } } });
     expect(dbg.lines.join("\n")).toContain("warnings:");
     expect(dbg.lines.join("\n")).toContain("legacy node id");
   });
 
-  test("a registered slug's error content is withheld, keeping the structural fields", async () => {
-    // GraphQL error messages quote the slug verbatim ("Could not resolve to a
-    // Repository with the name 'o/secretrepo'"), so a redacted repository's
-    // error body is replaced wholesale; the classification fields survive.
-    registerRedactedSlug("o/secretrepo");
+  test("a masked slug's error content is withheld, keeping the structural fields", async () => {
+    // GraphQL error messages quote the slug verbatim ("Could not resolve to a Repository with the name 'o/secretrepo'"), so the error body is
+    // replaced wholesale.
+    const dbg = traceIo();
+    dbg.io.mask("o/secretrepo");
     stubFetch([
       () =>
         graphql({
@@ -329,12 +282,11 @@ describe("tryGraphql tracing and redaction", () => {
           ],
         }),
     ]);
-    let result: Awaited<ReturnType<ReturnType<typeof api>["tryGraphql"]>>;
-    try {
-      result = await api().tryGraphql(READ_OP, { owner: "o", repo: "secretrepo" }, "o/secretrepo");
-    } finally {
-      unregisterRedactedSlug("o/secretrepo");
-    }
+    const result = await api(dbg.io).tryGraphql(
+      READ_OP,
+      { owner: "o", repo: "secretrepo" },
+      "o/secretrepo",
+    );
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
@@ -345,11 +297,9 @@ describe("tryGraphql tracing and redaction", () => {
   });
 
   test("a redacted HTTP-level rate limit keeps its structural classification, nothing else", async () => {
-    // The withholding must not destroy rate-limit classification: with the
-    // message gone, only the structurally computed flag can distinguish a
-    // 403 rate limit from a permission denial. The docs URL is rebuilt away
-    // with everything else outside the whitelist.
-    registerRedactedSlug("o/secretrepo");
+    // With the message gone, only the structurally computed flag can distinguish a 403 rate limit from a permission denial.
+    const dbg = traceIo();
+    dbg.io.mask("o/secretrepo");
     stubFetch([
       () =>
         new Response(
@@ -366,52 +316,107 @@ describe("tryGraphql tracing and redaction", () => {
           },
         ),
     ]);
-    let result: Awaited<ReturnType<ReturnType<typeof api>["tryGraphql"]>>;
-    try {
-      result = await api().tryGraphql(READ_OP, { owner: "o", repo: "secretrepo" }, "o/secretrepo");
-    } finally {
-      unregisterRedactedSlug("o/secretrepo");
-    }
+    const result = await api(dbg.io).tryGraphql(
+      READ_OP,
+      { owner: "o", repo: "secretrepo" },
+      "o/secretrepo",
+    );
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
     expect(result.error.rateLimited).toBe(true);
-    expect(isRateLimitError(result.error)).toBe(true);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
     expect(result.error.message).toBe(REDACTED_RESPONSE_WITHHELD);
     expect(result.error.documentationUrl).toBeUndefined();
   });
 
-  test("a redacted slug's transport failure withholds the reason too", async () => {
-    registerRedactedSlug("o/secretrepo");
-    globalThis.fetch = (async () => {
-      throw new Error("socket hang up talking to o/secretrepo");
-    }) as unknown as typeof fetch;
-    try {
-      await expect(
-        api().tryGraphql(READ_OP, { owner: "o", repo: "secretrepo" }, "o/secretrepo"),
-      ).rejects.toThrow(/details withheld: the repository is redacted/);
-    } finally {
-      unregisterRedactedSlug("o/secretrepo");
-    }
+  test("a mask registered while the request is in flight redacts the trace and withholds the errors[] content", async () => {
+    // Redaction is read at emission, never snapshotted at request start: the stub masks the slug after the request went out.
+    const sent = async (maskInFlight: boolean) => {
+      const t = traceIo();
+      stubFetch([
+        () => {
+          if (maskInFlight) {
+            t.io.mask("o/secretrepo");
+          }
+          return graphql({
+            data: null,
+            errors: [{ type: "NOT_FOUND", message: "no repository named 'o/secretrepo'" }],
+          });
+        },
+      ]);
+      const result = await api(t.io).tryGraphql(
+        READ_OP,
+        { owner: "o", repo: "secretrepo", pattern: "CANARY-live" },
+        "o/secretrepo",
+      );
+      return { lines: t.lines, result };
+    };
+    const { lines, result } = await sent(true);
+    expect(lines).toContain("<redacted>");
+    expect("error" in result ? result.error.message : undefined).toBe(REDACTED_RESPONSE_WITHHELD);
+    const clear = await sent(false);
+    expectSealed(
+      { trace: lines.join("\n"), result: JSON.stringify(result) },
+      { trace: clear.lines.join("\n"), result: JSON.stringify(clear.result) },
+      ["secretrepo", "CANARY-live", "RepoToggles"],
+    );
+  });
+
+  test("a mask registered while the request is in flight withholds the transport-failure reason", async () => {
+    const t = traceIo();
+    const rawReason = "socket hang up talking to o/secretrepo";
+    replaceFetch(async () => {
+      t.io.mask("o/secretrepo");
+      throw new Error(rawReason);
+    });
+    expect(
+      await api(t.io).tryGraphql(READ_OP, { owner: "o", repo: "secretrepo" }, "o/secretrepo"),
+    ).toEqual({
+      failed:
+        "GRAPHQL RepoToggles failed: the transport failed before an HTTP response arrived (details withheld: the repository is redacted). Check network connectivity from the runner to https://api.test, then re-run",
+    });
   });
 
   test("a secret-named variable is masked in the trace and its error body withheld", async () => {
     stubFetch([
       () => graphql({ data: null, errors: [{ type: "UNPROCESSABLE", message: "echo: hunter2" }] }),
     ]);
-    const dbg = captureDebug();
-    let result: Awaited<ReturnType<ReturnType<typeof api>["tryGraphql"]>>;
-    try {
-      result = await api().tryGraphql(WRITE_OP, { id: "X", secret: "hunter2" }, "o/r");
-    } finally {
-      dbg.restore();
-    }
+    const dbg = traceIo();
+    const result = await api(dbg.io).tryGraphql(WRITE_OP, { id: "X", secret: "hunter2" }, "o/r");
     expect(dbg.lines.join("\n")).not.toContain("hunter2");
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
     expect(result.error.body).toBe(SECRET_RESPONSE_WITHHELD);
+  });
+
+  test("the caller's mark withholds an error body whose variables name no scanned field", async () => {
+    const echo = () =>
+      graphql({ data: null, errors: [{ type: "UNPROCESSABLE", message: "echo: hunter2" }] });
+    stubFetch([echo]);
+    const dbg = traceIo();
+    const marked = await api(dbg.io).tryGraphql(WRITE_OP, { id: "X", token: "hunter2" }, "o/r", {
+      carriesSecret: true,
+    });
+    expect(dbg.lines.filter((line) => line.startsWith("GRAPHQL "))).toEqual([
+      expect.stringMatching(
+        /^GRAPHQL UpdateToggles -> 200 \(\d+ms\) variables: <withheld: the request carried a resolved secret>$/,
+      ),
+    ]);
+    expect(dbg.lines.join("\n")).not.toContain("hunter2");
+    expect(marked).toEqual({
+      error: {
+        status: 422,
+        message: SECRET_RESPONSE_WITHHELD,
+        body: SECRET_RESPONSE_WITHHELD,
+        graphqlTypes: ["UNPROCESSABLE"],
+      },
+    });
+    stubFetch([echo]);
+    const unmarked = await api().tryGraphql(WRITE_OP, { id: "X", token: "hunter2" }, "o/r");
+    expect("error" in unmarked && unmarked.error.message).toBe("echo: hunter2");
   });
 
   test("warnings on a secret-carrying request keep only their count", async () => {
@@ -422,23 +427,37 @@ describe("tryGraphql tracing and redaction", () => {
           extensions: { warnings: [{ type: "DEPRECATION", message: "echo: hunter2" }] },
         }),
     ]);
-    const dbg = captureDebug();
-    try {
-      await api().tryGraphql(WRITE_OP, { id: "X", secret: "hunter2" }, "o/r");
-    } finally {
-      dbg.restore();
-    }
+    const dbg = traceIo();
+    await api(dbg.io).tryGraphql(WRITE_OP, { id: "X", secret: "hunter2" }, "o/r");
     const trace = dbg.lines.join("\n");
     expect(trace).toContain("warnings: 1 (details withheld");
     expect(trace).not.toContain("hunter2");
   });
 
-  test("a network-level failure throws with the GRAPHQL label and rerun advice", async () => {
-    globalThis.fetch = (async () => {
-      throw new Error("socket hang up");
-    }) as unknown as typeof fetch;
-    await expect(api().tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).rejects.toThrow(
-      /GRAPHQL RepoToggles failed: socket hang up\. Check network connectivity/,
-    );
-  });
+  test.each([
+    ["timers", TIMERS_SCHEDULER],
+    ["immediate", IMMEDIATE_SCHEDULER],
+  ])(
+    "a network-level failure fails with the GRAPHQL label and rerun advice (%s scheduler)",
+    async (_label, scheduler) => {
+      // The throttling plugin inspects every failed /graphql request and reads `error.response.headers`, which a transport error lacks; the
+      // original error must survive that handler under both schedulers.
+      replaceFetch(async () => {
+        throw new Error("socket hang up");
+      });
+      const client = new GitHubApi({
+        token: "t",
+        io: traceIo().io,
+        baseUrl: "https://api.test",
+        apiVersion: DEFAULT_API_VERSION,
+        retryBaseMs: 1,
+        scheduler,
+      });
+      expect(await client.tryGraphql(READ_OP, { owner: "o", repo: "r" }, "o/r")).toEqual({
+        failed: expect.stringMatching(
+          /GRAPHQL RepoToggles failed: socket hang up\. Check network connectivity/,
+        ),
+      });
+    },
+  );
 });

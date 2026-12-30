@@ -1,15 +1,39 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.8/schema.json",
-  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "files": { "includes": ["**", "!lib", "!src/upstream-gaps/index.ts"] },
-  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
+  "extends": ["./biome.local.jsonc"],
+  "markdown": { "parser": { "frontmatter": true } },
   "linter": {
     "enabled": true,
     "rules": {
-      "preset": "recommended",
-      "correctness": { "noUnusedImports": "error", "noUnusedVariables": "error" },
-      "style": { "noNonNullAssertion": "error" }
+      "complexity": {
+        "noExcessiveCognitiveComplexity": {
+          "level": "warn",
+          "options": { "maxAllowedComplexity": 15 }
+        },
+        "noExcessiveLinesPerFunction": { "level": "warn", "options": { "maxLines": 80 } },
+        "useMaxParams": { "level": "warn", "options": { "max": 6 } }
+      },
+      "style": {
+        "noNestedTernary": "error",
+        "noUselessElse": "error",
+        "noNegationElse": "error",
+        "noParameterAssign": "error"
+      },
+      "suspicious": { "noAssignInExpressions": "error", "noUnusedExpressions": "error" },
+      "performance": { "noBarrelFile": "error", "noReExportAll": "error" },
+      "correctness": { "noInvalidUseBeforeDeclaration": "error" }
     }
   },
-  "javascript": { "formatter": { "quoteStyle": "double" } }
+  "overrides": [
+    {
+      "includes": [
+        "biome.json",
+        ".github/repo-platform-manifest.json",
+        ".github/settings.yml",
+        "**/LICENSE.md"
+      ],
+      "formatter": { "enabled": false },
+      "linter": { "enabled": false },
+      "assist": { "enabled": false }
+    }
+  ]
 }

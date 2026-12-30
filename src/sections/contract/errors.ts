@@ -1,57 +1,83 @@
-/** Error classification: permission denials, rate limits, and rejection advice. */
+/**
+ * What ends a section's work, as a value, and failureFor(), the one classifier from an API error to it. The order of
+ * its branches is the policy: a rate limit and a definitive rejection are judged ahead of the permission branch, so
+ * neither can be skipped as a missing grant under on-missing-permission.
+ */
 
-import type { ApiError } from "../../github/api.js";
-import { isPermissionError, isRateLimitError } from "../../github/api.js";
-import type { HintableStatus } from "./endpoints.js";
+import { type ApiError, classifyApiError } from "../../github/api-error.js";
+import { definitiveRejection, type HintableStatus } from "./endpoints.js";
+import { toleratedGraphqlErrors } from "./graphql.js";
+import type { SectionMeta } from "./module.js";
 import {
   endpointPermission,
   type FailingOp,
-  type SectionMeta,
   sectionGrant,
   sectionOperations,
-} from "./module.js";
-import { grantFor, type SectionPermission } from "./permissions.js";
-
-export class PermissionDenied extends Error {
-  constructor(
-    readonly section: string,
-    readonly detail: string,
-    /** The HTTP status that raised the denial, for the redacted view's safe code. */
-    readonly status: number,
-  ) {
-    super(`${section}: ${detail}`);
-  }
-}
+} from "./operations.js";
+import {
+  coversPermission,
+  grantFor,
+  type SectionPermission,
+  samePermission,
+} from "./permissions.js";
 
 /**
- * Structural equality of two effective endpoint permissions. The override
- * declarations are separate object literals (the OIDC pair declares two
- * distinct {repo: ["actions"]} values), so reference equality cannot group
- * them; compare the repo resources as a set plus the org grant.
+ * What ends a section's work, as a value. `message` is the whole line the loops report; `kind` is read for policy
+ * alone (a denial's partial-success handling in engine/orchestrate.ts), never to rebuild prose. The denial alone
+ * carries more: its `status` is the safe code the redacted view shows.
+ *
+ *   live-shape  -> GitHub's answer parsed but cannot be reconciled (an item without an id, a repeated rule type)
+ *   refused     -> the section declines to proceed: the settings file conflicts with live state, an actor cannot be resolved, a write would drop live values the file omits
+ *   unverified  -> a write landed but its echo disagrees with what was set
+ *   thrown      -> an exception escaped a section: the client's own throw on an unmarked request, or a BUG invariant
  */
-function samePermission(a: SectionPermission | "none", b: SectionPermission | "none"): boolean {
-  if (a === "none" || b === "none") {
-    return a === b;
-  }
-  if (a.org !== b.org || a.repo.length !== b.repo.length) {
-    return false;
-  }
-  const sortedA = [...a.repo].sort();
-  const sortedB = [...b.repo].sort();
-  return sortedA.every((resource, index) => resource === sortedB[index]);
+export type SectionFailure =
+  | {
+      readonly kind: PlainFailureKind;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "permission-denied";
+      readonly section: string;
+      readonly detail: string;
+      readonly status: number;
+      readonly message: string;
+    };
+
+/** Every kind but the denial, whose value carries more than a message. */
+export type PlainFailureKind =
+  | "rate-limit"
+  | "rejected"
+  | "server-error"
+  | "unauthorized"
+  | "validation"
+  | "transport"
+  | "malformed"
+  | "declared-duplicate"
+  | "live-duplicate"
+  | "live-shape"
+  | "refused"
+  | "unverified"
+  | "thrown";
+
+/** A failure of any plain kind; `message` is the whole line, section key first. */
+export function sectionFailure(kind: PlainFailureKind, message: string): SectionFailure {
+  return { kind, message };
+}
+
+/** The value form of an exception a section loop caught; the message is the error's own. */
+export function thrown(error: unknown): SectionFailure {
+  return { kind: "thrown", message: error instanceof Error ? error.message : String(error) };
+}
+
+function permissionDenied(section: string, detail: string, status: number): SectionFailure {
+  return { kind: "permission-denied", section, detail, status, message: `${section}: ${detail}` };
 }
 
 /**
- * The access level denial advice should ask for on an override permission:
- * "write" when ANY of the section's endpoints or GraphQL operations carrying
- * that same effective permission is write-graded, else "read". Grading by
- * the SECTION's need rather than the failing operation keeps the fix to one
- * round trip: the apply-mode preflight probes with reads, so a read-level
- * advice on a permission the section also writes with (the OIDC GET/PUT
- * pair) would have the user grant read, pass preflight, and then fail again
- * on the write. A permission the section only reads with (the branch-policy
- * list; its write siblings live on a different permission) still advises
- * read.
+ * Graded by the SECTION's need so the fix costs one round trip: apply-mode preflight probes with reads,
+ * so read-level advice on a permission the section also writes with (the OIDC GET/PUT pair) would pass
+ * preflight and fail on the write. A permission the section only reads with still advises read.
  */
 export function overrideAdviceLevel(
   section: SectionMeta,
@@ -64,77 +90,132 @@ export function overrideAdviceLevel(
     : "read";
 }
 
-export function throwFor(
+/** Outcome and rejection prose is lowercase (it doubles as the declaration's description); in a message it starts a sentence. */
+function sentence(clause: string): string {
+  return clause.charAt(0).toUpperCase() + clause.slice(1);
+}
+
+/**
+ * `operation` says WHAT was being done in settings-file terms. `op` supplies the hints and denial hint and resolves
+ * the EFFECTIVE permission: an override the section's grant does not cover renders its own grant advice, and a
+ * public operation ("none") cannot be a missing-grant failure, so its 403/404 takes the generic branch; a GraphQL
+ * failure renders `GRAPHQL <opName>` in the method/path slot.
+ */
+interface FailureContext {
+  readonly operation?: string;
+  readonly op?: FailingOp;
+}
+
+/**
+ * The two spellings of the failed request: the operation label says what was being done, and the raw method/path
+ * keeps the request identifiable.
+ *
+ *   cause   -> creating ruleset "x" failed - POST /repos/...: 422 ...
+ *   denied  -> POST /repos/... (creating ruleset "x"): 403 ...
+ */
+function requestLines(
+  method: string,
+  path: string,
+  error: ApiError,
+  operation: string | undefined,
+): { cause: string; denied: string } {
+  const request = `${method} ${path}`;
+  const outcome = `${error.status} ${error.message}`;
+  return {
+    cause: `${operation ? `${operation} failed - ` : ""}${request}: ${outcome}`,
+    denied: `${request}${operation ? ` (${operation})` : ""}: ${outcome}`,
+  };
+}
+
+/**
+ * The denial's advice: the section's own grant whenever it covers the EFFECTIVE permission, else that permission's
+ * grant at the level the section needs; then the endpoint's hint. An override the section's grant covers (the team
+ * list, gated at the repository half alone) is no second grant to ask for: advising only its own read would pass
+ * the preflight and be denied at the section's first write.
+ */
+function denialAdvice(
+  section: SectionMeta,
+  effective: SectionPermission | undefined,
+  op: FailingOp | undefined,
+): string {
+  const grant =
+    effective !== undefined && !coversPermission(section.permission, effective)
+      ? grantFor(effective, undefined, overrideAdviceLevel(section, effective))
+      : sectionGrant(section);
+  const denialHint = op?.denialHint ? `. Note: ${op.denialHint}` : "";
+  return `To fix, ${grant}${denialHint}`;
+}
+
+/**
+ * The advice a rejection's declaration carries: a GraphQL op's declared outcome prose for each observed error type
+ * (a GraphQL rejection carries types, not a status), a REST endpoint's hint for the status.
+ */
+function rejectionAdvice(op: FailingOp | undefined, error: ApiError): string | undefined {
+  if (op === undefined) {
+    return undefined;
+  }
+  if ("outcomes" in op) {
+    return toleratedGraphqlErrors(op)
+      .filter((type) => error.graphqlTypes?.includes(type))
+      .map((type) => op.outcomes[type])
+      .filter((outcome): outcome is string => outcome !== undefined)
+      .map(sentence)
+      .join(". ");
+  }
+  return op.hints?.[error.status as HintableStatus];
+}
+
+export function failureFor(
   section: SectionMeta,
   method: string,
   path: string,
   error: ApiError,
-  context?: {
-    operation?: string;
-    /**
-     * The declaration behind the failing request - a REST EndpointDecl or a
-     * GraphqlOpDecl (a GraphQL failure renders `GRAPHQL <opName>` in the
-     * method/path slot). Supplies the status hints and denial hint, and
-     * resolves the EFFECTIVE permission: an operation with a permission
-     * override renders its own grant advice instead of the section's, and a
-     * public operation ("none") cannot be a missing-grant failure at all, so
-     * its 403/404 takes the generic branch.
-     */
-    op?: FailingOp;
-  },
-): never {
-  // "creating ruleset "x" failed - POST /repos/...": the operation label says
-  // WHAT was being done in settings-file terms; the raw method/path stays so
-  // the failing request is still identifiable.
-  const operation = context?.operation ? `${context.operation} failed - ` : "";
-  const cause = `${operation}${method} ${path}: ${error.status} ${error.message}`;
-  if (isRateLimitError(error)) {
-    // Includes primary and secondary rate limits delivered as 403; those
-    // must not be mistaken for missing permissions.
-    throw new Error(
-      `${section.key}: ${cause}. The API rate limit was hit; re-run the workflow after the limit resets, or use a token with a higher rate limit`,
-    );
+  context?: FailureContext,
+): SectionFailure {
+  const { cause, denied } = requestLines(method, path, error, context?.operation);
+  const kind = classifyApiError(error);
+  if (kind === "rate-limit") {
+    // Secondary rate limits arrive as 403 and must not read as missing permissions.
+    return {
+      kind: "rate-limit",
+      message: `${section.key}: ${cause}. The API rate limit was hit; re-run after the limit resets, or use a token with a higher rate limit`,
+    };
   }
-  const effective = context?.op ? endpointPermission(section, context.op) : undefined;
-  if (isPermissionError(error) && effective !== "none") {
+  const op = context?.op;
+  // Ahead of the permission branch: the status is a denial's, the message is not.
+  const rejection = op !== undefined && "route" in op ? definitiveRejection(op, error) : undefined;
+  if (rejection !== undefined) {
+    return { kind: "rejected", message: `${section.key}: ${cause}. ${sentence(rejection.advice)}` };
+  }
+  const effective = op ? endpointPermission(section, op) : undefined;
+  if (kind === "permission" && effective !== "none") {
     const alsoMissing =
       error.status === 404 ? " (a 404 here can also mean the resource does not exist)" : "";
-    // An operation whose 403/404 is AMBIGUOUS (it can mean something other
-    // than a missing grant) says so here, right where the user reads the
-    // grant advice.
-    const denialHint = context?.op?.denialHint ? `. Note: ${context.op.denialHint}` : "";
-    // The section's grant prose carries its caveats, so it stays the default;
-    // an operation override names a DIFFERENT permission, so only then is the
-    // advice re-derived from the override - at the level the SECTION needs
-    // on that permission (see overrideAdviceLevel), so a denied read never
-    // asks for a write grant the section cannot use, and never advises a
-    // read grant a sibling write on the same permission would outgrow.
-    const grant =
-      effective !== undefined && effective !== section.permission
-        ? grantFor(effective, undefined, overrideAdviceLevel(section, effective))
-        : sectionGrant(section);
-    throw new PermissionDenied(
+    return permissionDenied(
       section.key,
-      `the token was denied ${cause}${alsoMissing}. To fix, ${grant}${denialHint}`,
+      `the token was denied ${denied}${alsoMissing}. ${denialAdvice(section, effective, op)}`,
       error.status,
     );
   }
   if (error.status >= 500) {
-    throw new Error(
-      `${section.key}: ${cause}. GitHub returned a server error; re-run the workflow, and retry later if it persists`,
-    );
+    return {
+      kind: "server-error",
+      message: `${section.key}: ${cause}. GitHub returned a server error; re-run, and retry later if it persists`,
+    };
   }
   if (error.status === 401) {
-    throw new Error(
-      `${section.key}: ${cause}. The token was rejected as invalid or expired; update the token input (or the secret it reads) with a valid, unexpired PAT`,
-    );
+    return {
+      kind: "unauthorized",
+      message: `${section.key}: ${cause}. The token was rejected as invalid or expired; update the token input (or the secret it reads) with a valid, unexpired PAT`,
+    };
   }
-  const advice = context?.op?.hints?.[error.status as HintableStatus];
+  const advice = rejectionAdvice(op, error);
   const hint = advice ? `. ${advice}` : "";
   const docs = error.documentationUrl
     ? `. The fields and values this endpoint accepts are documented at ${error.documentationUrl}`
     : "";
-  throw new Error(
-    `${section.key}: ${cause}. The API rejected the request; fix the "${section.key}" values in the settings file to satisfy the message above${hint}${docs}`,
-  );
+  return {
+    kind: "validation",
+    message: `${section.key}: ${cause}. The API rejected the request; fix the "${section.key}" values in the settings file to satisfy the message above${hint}${docs}`,
+  };
 }

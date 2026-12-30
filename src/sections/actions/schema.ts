@@ -1,96 +1,145 @@
 /** The `actions:` section's schema slice; root src/schema.ts composes the SettingsFile property from it. */
 
 import { z } from "zod";
+import {
+  ACCESS_LEVELS,
+  ALLOWED_ACTIONS,
+  APPROVAL_POLICIES,
+  DEFAULT_WORKFLOW_PERMISSIONS,
+  ForkPrWorkflowsPrivateRepos,
+  SelectedActions,
+} from "../../generated/spec-enums.js";
+import { describeValue } from "../../plain-data.js";
+import { open, rule } from "../shared/schema-helpers.js";
 
-export const ActionsConfig = z
-  .object({
-    enabled: z
-      .boolean()
-      .optional()
-      .describe("PUT /repos/{r}/actions/permissions: whether Actions runs at all."),
-    allowed_actions: z
-      .enum(["all", "local_only", "selected"])
-      .optional()
-      .describe('Which actions may run; "selected" pairs with selected_actions below.'),
-    selected_actions: z
-      .record(z.string(), z.unknown())
-      .optional()
-      .describe("PUT /repos/{r}/actions/permissions/selected-actions (allowed_actions: selected)"),
-    default_workflow_permissions: z
-      .enum(["read", "write"])
-      .optional()
-      .describe("PUT /repos/{r}/actions/permissions/workflow: the default GITHUB_TOKEN grant."),
-    can_approve_pull_request_reviews: z
-      .boolean()
-      .optional()
-      .describe("Whether workflows may approve pull request reviews."),
-    access_level: z
-      .enum(["none", "user", "organization"])
-      .optional()
-      .describe("PUT /repos/{r}/actions/permissions/access (private repositories only)"),
-    artifact_and_log_retention: z
-      .object({ days: z.number() })
-      .optional()
-      .describe(
-        "PUT /repos/{r}/actions/permissions/artifact-and-log-retention: how many days artifacts and workflow logs are kept, e.g. { days: 90 }. The body passes through verbatim, so future fields GitHub adds work unchanged.",
-      ),
-    // STRICT, unlike its siblings: each cache limit is the entire body of
-    // its own endpoint, so an unrecognized cache key has no passthrough
-    // destination and can only be a typo.
-    cache: z
-      .strictObject({
-        max_cache_retention_days: z.number().optional(),
-        max_cache_size_gb: z.number().optional(),
-      })
-      .optional()
-      .describe(
-        "Actions cache limits, each key routed to its own endpoint: max_cache_retention_days -> PUT /repos/{r}/actions/cache/retention-limit, max_cache_size_gb -> PUT /repos/{r}/actions/cache/storage-limit. Keys other than these two are rejected (each limit has its own single-field endpoint, so an extra key could only be a typo).",
-      ),
-    oidc_customization_sub: z
-      .object({
-        use_default: z.boolean(),
-        include_claim_keys: z.array(z.string()).optional(),
-        use_immutable_subject: z.boolean().optional(),
-      })
-      .optional()
-      .describe(
-        "PUT /repos/{r}/actions/oidc/customization/sub: the OIDC subject claim template for this repository's workflow tokens, e.g. { use_default: false, include_claim_keys: [repo, context] } (keys must be unique). Claim-key ORDER defines the subject format, so check mode compares a declared list positionally; an omitted list on a custom template opts into the organization template and is not compared. use_immutable_subject switches the whole subject to the stable repository-ID-based format; omitted, the organization setting or the repository's creation date decides, and only a declared value is compared. Unlike the rest of this section, these endpoints need the \"Actions\" PAT permission rather than Administration.",
-      ),
-    fork_pr_contributor_approval: z
-      .object({ approval_policy: z.string() })
-      .optional()
-      .describe(
-        "PUT /repos/{r}/actions/permissions/fork-pr-contributor-approval: when workflows triggered by fork pull requests need a maintainer's approval before they run, e.g. { approval_policy: first_time_contributors }. The policies GitHub accepts today are first_time_contributors_new_to_github, first_time_contributors, and all_external_contributors. The body passes through verbatim, so future fields GitHub adds work unchanged.",
-      ),
-    fork_pr_workflows_private_repos: z
-      .object({
-        run_workflows_from_fork_pull_requests: z.boolean(),
-        send_write_tokens_to_workflows: z.boolean(),
-        send_secrets_and_variables: z.boolean(),
-        require_approval_for_fork_pr_workflows: z.boolean(),
-      })
-      .optional()
-      .describe(
-        "PUT /repos/{r}/actions/permissions/fork-pr-workflows-private-repos: whether pull requests from forks may run workflows on this private repository, and what those workflows receive. All four toggles are required: GitHub does not document whether the PUT preserves or resets an omitted toggle, so the file declares the complete policy - which is also the posture that leaves no toggle unwatched. The body passes through verbatim, so future fields GitHub adds work unchanged.",
-      ),
-  })
-  .superRefine((declared, refineCtx) => {
-    // The policy-allowlist contradiction lives HERE, in the shape, not in
-    // run(): upfront document validation rejects the document in BOTH modes
-    // before ANY section writes. A run()-time throw would fire only when this
-    // section runs, after earlier sections already wrote - half-applying the
-    // run (the environments flag-pairing precedent).
-    if (declared.selected_actions === undefined || declared.allowed_actions === undefined) {
-      return;
-    }
-    if (declared.allowed_actions !== "selected") {
-      refineCtx.addIssue({
+/** GitHub's rule for an OIDC claim key; the PUT 422s on anything else. */
+const CLAIM_KEY = /^[A-Za-z0-9_]+$/;
+
+/** [path to the holder, field] pairs the GET reports and the PUT does not take; declared, one could only diff against live and re-PUT forever, so the parse refuses it by name. */
+const REPORTED_ONLY: readonly (readonly [readonly string[], string])[] = [
+  [[], "selected_actions_url"],
+  [["artifact_and_log_retention"], "maximum_allowed_days"],
+  [["oidc_customization_sub"], "sub_claim_prefix"],
+];
+
+/** The holder is read off the open() parse output, which is how the refinement sees a key the shape does not declare. */
+function refuseReportedOnly(ctx: z.core.$RefinementCtx, declared: object): void {
+  for (const [path, field] of REPORTED_ONLY) {
+    const holder = path.reduce<unknown>(
+      (node, key) =>
+        typeof node === "object" && node !== null ? Reflect.get(node, key) : undefined,
+      declared,
+    );
+    if (typeof holder === "object" && holder !== null && Object.hasOwn(holder, field)) {
+      ctx.addIssue({
         code: "custom",
-        path: ["selected_actions"],
-        message: `selected_actions is declared together with allowed_actions: "${declared.allowed_actions}", but an allowlist only applies under allowed_actions: "selected". Set allowed_actions to "selected", or remove selected_actions`,
+        path: [...path, field],
+        message:
+          `${field} is a value GitHub reports, not a setting it accepts (the GET returns it, the PUT does not take it), ` +
+          "so a declared value could never be applied; remove it from the settings file",
       });
     }
-  })
-  .describe("GitHub Actions settings, routed to the right endpoint by key.")
+  }
+}
+
+/** Each claim key must be unique: GitHub 422s a repeated one, and a repeat cannot mean anything in a subject template. */
+const ClaimKeys = z
+  .array(
+    z.string().regex(CLAIM_KEY, {
+      error:
+        'a claim key holds only letters, digits, and underscores (such as "repo" or "job_workflow_ref")',
+    }),
+  )
+  .check(
+    rule((keys, refineCtx) => {
+      // A raw item beside its own shape issue is passed over (see ../shared/raw-values.ts): a YAML alias repeats one
+      // mapping at two items, and rendering it into the message can throw.
+      const seen = new Set<string>();
+      keys.forEach((key, index) => {
+        if (typeof key !== "string") {
+          return;
+        }
+        if (seen.has(key)) {
+          refineCtx.addIssue({
+            code: "custom",
+            path: [index],
+            message: `"${key}" repeats an earlier claim key; GitHub requires the keys to be unique`,
+          });
+        }
+        seen.add(key);
+      });
+    }),
+  );
+
+/** Two variants discriminated on use_default, so the plan narrows on the flag instead of re-checking it; the default variant is open(), so a list declared beside use_default: true is refused by name here rather than riding through. */
+export const OidcTemplate = z
+  .discriminatedUnion("use_default", [
+    open({ use_default: z.literal(true), use_immutable_subject: z.boolean().optional() }),
+    open({
+      use_default: z.literal(false),
+      include_claim_keys: ClaimKeys.optional(),
+      use_immutable_subject: z.boolean().optional(),
+    }),
+  ])
+  .check(
+    rule((declared, refineCtx) => {
+      // A raw use_default beside its own shape issue is truthy without being true and selects no template.
+      if (declared.use_default === true && Object.hasOwn(declared, "include_claim_keys")) {
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["include_claim_keys"],
+          message:
+            "GitHub ignores include_claim_keys under use_default: true, so the declared list could never take; " +
+            "set use_default: false for a custom template, or remove the list",
+        });
+      }
+    }),
+  );
+
+/** The declared actions: mapping, open so an undeclared key rides through to the base permissions PUT. */
+export const ActionsConfig = open({
+  enabled: z.boolean().optional(),
+  allowed_actions: z.enum(ALLOWED_ACTIONS).optional(),
+  sha_pinning_required: z.boolean().optional(),
+  // Rendered STRICT: the spec documents the complete allowlist body, and this PUT has no unrecognized-key
+  // note, so a misspelled key would otherwise re-PUT on every run without a word.
+  selected_actions: SelectedActions.optional(),
+  default_workflow_permissions: z.enum(DEFAULT_WORKFLOW_PERMISSIONS).optional(),
+  can_approve_pull_request_reviews: z.boolean().optional(),
+  access_level: z.enum(ACCESS_LEVELS).optional(),
+  // The upper bounds of the retention and cache limits are plan-dependent, so only the integer rule is checked here.
+  artifact_and_log_retention: open({ days: z.int().positive() }).optional(),
+  // STRICT, unlike its siblings: each cache limit is the entire body of its own endpoint, so an
+  // unrecognized cache key has no passthrough destination and can only be a typo.
+  cache: z
+    .strictObject({
+      max_cache_retention_days: z.int().positive().optional(),
+      max_cache_size_gb: z.int().positive().optional(),
+    })
+    .optional(),
+  oidc_customization_sub: OidcTemplate.optional(),
+  fork_pr_contributor_approval: open({ approval_policy: z.enum(APPROVAL_POLICIES) }).optional(),
+  // open() over the generated body, which only the section can mint (shared/schema-marks.ts): a passthrough
+  // mapping whose published form says nothing about undeclared keys. The docs advise declaring all four toggles.
+  fork_pr_workflows_private_repos: open(ForkPrWorkflowsPrivateRepos.shape).optional(),
+})
+  .check(
+    rule((declared, refineCtx) => {
+      // Checked in the shape, not in plan(), so both modes reject the document before ANY section
+      // writes; a plan-time throw would fire after earlier sections already wrote.
+      refuseReportedOnly(refineCtx, declared);
+      if (declared.selected_actions === undefined || declared.allowed_actions === undefined) {
+        return;
+      }
+      if (declared.allowed_actions !== "selected") {
+        refineCtx.addIssue({
+          code: "custom",
+          path: ["selected_actions"],
+          message: `selected_actions is declared together with allowed_actions: ${describeValue(declared.allowed_actions)}, but an allowlist only applies under allowed_actions: "selected". Set allowed_actions to "selected", or remove selected_actions`,
+        });
+      }
+    }),
+  )
   .meta({ id: "ActionsConfig" });
+
 export type ActionsConfig = z.infer<typeof ActionsConfig>;

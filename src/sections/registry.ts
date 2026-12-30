@@ -1,16 +1,15 @@
 /**
- * The single registration point for section modules. `byKey` is checked
- * against a mapped type, so the compiler enforces that every SectionKey has
- * a module AND that each module sits under its own key, while `satisfies`
- * keeps each module's LITERAL type - its exact endpoint and GraphQL role
- * names - for the key unions derived below; execution order comes from
- * SECTION_KEYS alone. Adding a section: create sections/<key>/ exporting
- * a SectionModule, add the key to SECTION_KEYS in schema.ts, and add one
- * line here.
+ * `byKey` is checked against a mapped type (every SectionKey has a module, under its own key) while
+ * `satisfies` keeps each module's LITERAL type for the key unions derived below; execution order comes
+ * from SECTION_KEYS alone.
+ *
+ *   adding a section: create sections/<key>/ -> add the key to SECTION_KEYS in schema.ts -> add one line here
  */
 
+import { err, ok } from "neverthrow";
 import type { z } from "zod";
-import { SECTION_KEYS, type SectionKey } from "../schema.js";
+import { type ListSection, SECTION_KEYS, type SectionKey } from "../schema.js";
+import type { DeepReadonly, MustBeNever } from "../types.js";
 import { actionsSection } from "./actions/index.js";
 import { actionsSecretsSection } from "./actions_secrets/index.js";
 import { actionsVariablesSection } from "./actions_variables/index.js";
@@ -23,9 +22,22 @@ import { codeQualitySetupSection } from "./code_quality_setup/index.js";
 import { codeScanningDefaultSetupSection } from "./code_scanning_default_setup/index.js";
 import { codespacesSecretsSection } from "./codespaces_secrets/index.js";
 import { collaboratorsSection } from "./collaborators/index.js";
+import type { ValidatedInput } from "./contract/declared.js";
 import type { EndpointDecl } from "./contract/endpoints.js";
 import type { GraphqlOpDecl } from "./contract/graphql.js";
-import type { SectionModule } from "./contract/module.js";
+import type { KeyedListLayering } from "./contract/keyed-list.js";
+import {
+  type DeclaresRead,
+  deepFreeze,
+  type EndpointDict,
+  freezeDeclarations,
+  type GraphqlDict,
+  type ORG_PROBE,
+  type SectionModule,
+} from "./contract/module.js";
+import { gatedByOwner } from "./contract/owner.js";
+import type { PlanContext, SnapshotContext } from "./contract/plan.js";
+import { plannedPathRefusal } from "./contract/requests.js";
 import { customPropertiesSection } from "./custom_properties/index.js";
 import { dependabotSecretsSection } from "./dependabot_secrets/index.js";
 import { deployKeysSection } from "./deploy_keys/index.js";
@@ -70,67 +82,222 @@ const byKey = {
   secret_scanning_custom_patterns: secretScanningPatternsSection,
 } satisfies { [K in SectionKey]: SectionModule<K> };
 
-/** Each section's module with its literal endpoint/GraphQL dictionaries. */
 type SectionModules = typeof byKey;
 
+/** Read off the handler signature, not the module's own declarations, so the two can be compared. */
+type PlanTypedOver<M> = M extends {
+  plan: (ctx: PlanContext<infer E, infer G, infer K>, desired: infer D) => unknown;
+}
+  ? { key: K; endpoints: E; graphql: G; desired: D }
+  : never;
+
+/** The GraphQL arm defaults to GraphqlDict when the module declares none, which is what `SectionModule<"key", typeof ENDPOINTS>` supplies. */
+type ExpectedPlanDeclarations<K extends SectionKey, M> = {
+  key: K;
+  endpoints: M extends { endpoints: infer E extends EndpointDict } ? E : never;
+  graphql: M extends { graphql: infer G extends GraphqlDict } ? G : GraphqlDict;
+  desired: ValidatedInput<K>;
+};
+
+type Invariant<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
 /**
- * The `${section}.${role}` key union for REST endpoints - per section, or
- * across all sections by default. Derived from each module's literal
- * ENDPOINTS type, so this union (and every consumer: the mock handler
- * tables, dispatch, fault directives) tracks the declarations by
- * construction; a key naming no declared endpoint does not compile.
+ * Compares the dictionaries as PROPERTIES: reaching them through the context would compare the bound read
+ * helpers, whose METHOD parameters TypeScript checks bivariantly, so a wider dictionary, a phantom role, a
+ * widened variables shape, or a narrowed declared value would all measure as equal. Exported for its
+ * negative control (test/sections/registry.test.ts).
+ */
+export type MisdeclaredPlanModule<K extends SectionKey, M> =
+  Invariant<PlanTypedOver<M>, ExpectedPlanDeclarations<K, M>> extends true ? never : K;
+
+type MisdeclaredPlanModules = {
+  [K in SectionKey]: MisdeclaredPlanModule<K, SectionModules[K]>;
+}[SectionKey];
+
+/**
+ * A plan typed over anything but its own key, literal dictionaries, and declared value fails here
+ * naming itself, instead of losing role checking silently.
+ */
+type _PlanModulesAreExact = MustBeNever<MisdeclaredPlanModules>;
+
+/** The key and dictionaries a module's snapshot() was TYPED over, or "absent" when it declares none. */
+type SnapshotTypedOver<M> = M extends {
+  snapshot: (ctx: SnapshotContext<infer E, infer G, infer K>) => unknown;
+}
+  ? { key: K; endpoints: E; graphql: G }
+  : "absent";
+
+/**
+ * `K` when module `M`'s snapshot() is typed over anything but its own dictionaries, never when it
+ * is exact or absent: the MisdeclaredPlanModule sibling for the read-back handler.
+ */
+export type MisdeclaredSnapshotModule<K extends SectionKey, M> =
+  SnapshotTypedOver<M> extends "absent"
+    ? never
+    : Invariant<SnapshotTypedOver<M>, Omit<ExpectedPlanDeclarations<K, M>, "desired">> extends true
+      ? never
+      : K;
+
+type MisdeclaredSnapshotModules = {
+  [K in SectionKey]: MisdeclaredSnapshotModule<K, SectionModules[K]>;
+}[SectionKey];
+
+/** Compile-time lockstep: a snapshot() over another section's dictionaries fails here by name. */
+type _SnapshotModulesAreExact = MustBeNever<MisdeclaredSnapshotModules>;
+
+/**
+ * `K` when module `M` declares a read (a GET or a GraphQL read) but no snapshot(). SnapshotFacet
+ * (contract/module.ts) measures this only on a module annotated over its literal dictionaries, and the
+ * factories' modules arrive under their own interfaces, so the door measures every registrant.
+ */
+export type ReadingModuleWithoutSnapshot<K extends SectionKey, M> =
+  SnapshotTypedOver<M> extends "absent"
+    ? DeclaresRead<
+        ExpectedPlanDeclarations<K, M>["endpoints"],
+        ExpectedPlanDeclarations<K, M>["graphql"]
+      > extends true
+      ? K
+      : never
+    : never;
+
+type ReadingModulesWithoutSnapshot = {
+  [K in SectionKey]: ReadingModuleWithoutSnapshot<K, SectionModules[K]>;
+}[SectionKey];
+
+/** A reading section registered without snapshot() fails here by name; only a write-only section may lack one. */
+type _ReadingModulesSnapshot = MustBeNever<ReadingModulesWithoutSnapshot>;
+
+/**
+ * A module flagged `ownerSensitivity: "org"` without the owner probe under its `org` role fails here by
+ * name: the owner gate (contract/owner.ts) reads that role, so the flag alone would promise a no-op the
+ * gate cannot perform.
+ */
+type OwnerGatesWithoutProbe = {
+  [K in SectionKey]: SectionModules[K] extends { readonly ownerSensitivity: "org" }
+    ? SectionModules[K]["endpoints"] extends {
+        readonly org: { readonly route: typeof ORG_PROBE.route };
+      }
+      ? never
+      : K
+    : never;
+}[SectionKey];
+
+type _OwnerGatesDeclareTheProbe = MustBeNever<OwnerGatesWithoutProbe>;
+
+/**
+ * Every list section layers by key, so a list module registered without `layering` fails here by name:
+ * the fold would otherwise have no key to union its entries by and would replace them silently.
+ */
+type ListModulesWithoutKey = {
+  [K in ListSection]: SectionModules[K] extends { readonly layering: KeyedListLayering }
+    ? never
+    : K;
+}[ListSection];
+
+type _ListModulesDeclareTheirKey = MustBeNever<ListModulesWithoutKey>;
+
+/**
+ * Derived from each module's literal ENDPOINTS, so every consumer (the mock handler tables, dispatch,
+ * fault directives) tracks the declarations by construction.
  */
 export type SectionEndpointKey<K extends SectionKey = SectionKey> = {
   [S in SectionKey]: `${S}.${keyof SectionModules[S]["endpoints"] & string}`;
 }[K];
 
-/**
- * The `${section}.${role}` key union for GraphQL operations, the
- * SectionEndpointKey sibling. A module without a `graphql` dictionary
- * contributes nothing (never), so the union spans exactly the declaring
- * sections.
- */
 export type SectionGraphqlKey<K extends SectionKey = SectionKey> = {
   [S in SectionKey]: SectionModules[S] extends { readonly graphql: infer G }
     ? `${S}.${keyof G & string}`
     : never;
 }[K];
 
-/**
- * The same registry under per-key SectionModule<K> types: the erased view
- * SECTIONS and sectionModule() serve. Erasure must go through THIS mapped
- * annotation (not straight from the literal types) because the compiler
- * relates SectionModule<K> to SectionModule<SectionKey> by variance, while
- * a literal module's closedSurface would be compared structurally against
- * the union-collapsed (never-keyed) wide form and rejected.
- */
+// Erasure goes through this mapped annotation: the compiler relates SectionModule<K> to SectionModule<SectionKey> by variance, while a literal module's closedSurface compared structurally against the union-collapsed wide form is rejected.
 const byKeyErased: { [K in SectionKey]: SectionModule<K> } = byKey;
 
-/** Every section module, in execution order. */
-export const SECTIONS: readonly SectionModule[] = SECTION_KEYS.map((key) => byKeyErased[key]);
+/**
+ * The two refusals every handler passes at the registry door. A foreign context: the runtime twin of PlanContext's
+ * key brand, for a JavaScript consumer and the erased roster (SECTIONS is homogeneous, so the brand cannot tell two
+ * members apart); a handler given another section's context would fail on its first read with an undefined port.
+ * A plan holding a write whose path cannot be built (plannedPathRefusal), so the section is refused whole.
+ *
+ *   refusal as a rejection         -> a synchronous throw would escape a consumer's `.catch()`
+ *   module property read per call  -> handlers read `this`, and a test stubs the module while the engine holds this
+ */
+function refusingAtTheDoor<K extends SectionKey>(module: SectionModule<K>): SectionModule<K> {
+  const foreign = (ctx: PlanContext, handler: "plan" | "snapshot"): string | null =>
+    ctx.section === module.key
+      ? null
+      : `${module.key}.${handler}() was given the context built for section "${ctx.section}"; build it from this module: ` +
+        `${handler}Context(sectionModule("${module.key}"), api, repo${handler === "plan" ? "" : ", onMissingPermission"})`;
+  return {
+    ...module,
+    plan: (ctx, desired) => {
+      const problem = foreign(ctx, "plan");
+      if (problem !== null) {
+        return Promise.reject(new Error(`BUG: ${problem}`));
+      }
 
-/** The loose shape validation accepts for a section's declared value. */
+      return module.plan(ctx, desired).then((planned) =>
+        planned.andThen((plan) => {
+          const refusal = plannedPathRefusal(module, ctx, plan.ops);
+          return refusal === undefined ? ok(plan) : err(refusal);
+        }),
+      );
+    },
+    ...(hasSnapshot(module)
+      ? {
+          snapshot: (ctx: SnapshotContext<EndpointDict, GraphqlDict, K>) => {
+            const problem = foreign(ctx, "snapshot");
+            return problem === null
+              ? module.snapshot(ctx)
+              : Promise.reject(new Error(`BUG: ${problem}`));
+          },
+        }
+      : {}),
+  };
+}
+
+function hasSnapshot<K extends SectionKey>(
+  module: SectionModule<K>,
+): module is SectionModule<K> & { snapshot: NonNullable<SectionModule<K>["snapshot"]> } {
+  return module.snapshot !== undefined;
+}
+
+// The one door out of src/sections: the owner gate, the door refusals, and the freeze are applied here once, not in 26 handlers, since modules arrive by several routes (literals, listSection, the factories) and no definition helper sees them all.
+const guarded: { [K in SectionKey]: SectionModule<K> } = Object.fromEntries(
+  SECTION_KEYS.map((key) => [
+    key,
+    freezeDeclarations(refusingAtTheDoor(gatedByOwner(byKeyErased[key]))),
+  ]),
+) as { [K in SectionKey]: SectionModule<K> };
+
+/** Every gated module, in SECTION_KEYS order: the execution order. */
+export const SECTIONS: readonly SectionModule[] = SECTION_KEYS.map((key) => guarded[key]);
+
 export function sectionShape(key: SectionKey): z.ZodType {
   return byKey[key].shape;
 }
 
 /** The section module for a key (validate.ts reads shape + closedSurface). */
 export function sectionModule<K extends SectionKey>(key: K): SectionModule<K> {
-  return byKeyErased[key];
+  return guarded[key];
 }
 
-/** One endpoint in the flattened cross-section view, tagged with its owner. */
-export type TaggedEndpoint = EndpointDecl & {
-  readonly section: SectionKey;
-  readonly role: string;
-};
+/** The key a list section's entries layer by; total because the registry requires the declaration (_ListModulesDeclareTheirKey). */
+export function listLayering(key: ListSection): KeyedListLayering {
+  const module: { readonly layering: KeyedListLayering } = byKey[key];
+  return module.layering;
+}
+
+export type TaggedEndpoint = DeepReadonly<
+  EndpointDecl & {
+    readonly section: SectionKey;
+    readonly role: string;
+  }
+>;
 
 /**
- * Construction-time guard on the "section.role" key space: ":" is RESERVED
- * for a future scope prefix ("<scope>:<section>.<role>", where a scope could
- * qualify a key by owner or ring), so no bare section key or role may
- * contain it - a colon smuggled in today would be indistinguishable from a
- * scoped key later. Both flattened views call this on every entry.
+ * ":" is RESERVED for a future scope prefix ("<scope>:<section>.<role>"); a colon smuggled in today
+ * would be indistinguishable from a scoped key later.
  */
 function assertScopeFree(kind: "section key" | "role", value: string): void {
   if (value.includes(":")) {
@@ -141,23 +308,10 @@ function assertScopeFree(kind: "section key" | "role", value: string): void {
 }
 
 /**
- * Every section's endpoints flattened into one dictionary keyed
- * `${sectionKey}.${role}` ("labels.update", "teams.org", ...). Keys are
- * globally unique by construction (section key + local role), and the
- * record is keyed by the exact SectionEndpointKey union, so a consumer
- * looking up a key no section declares does not compile. This is the
- * merge-ready single view downstream consumers (the e2e mock's route table,
- * USED_PATHS derivation) iterate, without renaming any section's local roles.
- *
- * The returned record, each tagged entry, and the nested statuses/permission
- * objects are frozen: they are (or reference) the section declarations, which
- * must never mutate at runtime, so a consumer cannot corrupt the source
- * dictionaries through this view.
- *
- * `sections` is injectable so the scope-free assert is directly testable;
- * production callers take the registry default, whose record is keyed by
- * the exact SectionEndpointKey union (an injected synthetic list keeps
- * string keys) - the allGraphqlOps overload shape.
+ * The single view the e2e mock's route table and USED_PATHS iterate, keyed by the exact SectionEndpointKey
+ * union so an undeclared lookup does not compile. The tagged entries are deep-frozen as they are built;
+ * their source declarations were frozen at registration. `sections` is injectable so the scope-free
+ * assert is testable; an injected list keeps string keys.
  */
 export function allEndpoints(): Readonly<Record<SectionEndpointKey, TaggedEndpoint>>;
 export function allEndpoints(
@@ -171,43 +325,23 @@ export function allEndpoints(
     assertScopeFree("section key", section.key);
     for (const [role, endpoint] of Object.entries(section.endpoints)) {
       assertScopeFree("role", role);
-      Object.freeze(endpoint.statuses);
-      if (endpoint.permission && typeof endpoint.permission === "object") {
-        Object.freeze(endpoint.permission);
-        Object.freeze(endpoint.permission.repo);
-      }
-      out[`${section.key}.${role}`] = Object.freeze({ ...endpoint, section: section.key, role });
+      out[`${section.key}.${role}`] = deepFreeze({ ...endpoint, section: section.key, role });
     }
   }
   return Object.freeze(out);
 }
 
-/** One GraphQL operation in the flattened cross-section view, tagged with its owner. */
-export type TaggedGraphqlOp = GraphqlOpDecl & {
-  readonly section: SectionKey;
-  readonly role: string;
-};
+export type TaggedGraphqlOp = DeepReadonly<
+  GraphqlOpDecl & {
+    readonly section: SectionKey;
+    readonly role: string;
+  }
+>;
 
 /**
- * Every section's GraphQL operations flattened into one dictionary keyed
- * `${sectionKey}.${role}`, the allEndpoints() sibling the e2e mock's dispatch
- * table, the coverage tripwire, and the fault-key universe iterate. Frozen
- * for the same reason: the declarations must never mutate at runtime.
- *
- * Two shapes are asserted here, at construction, because the rest of the
- * system depends on them:
- *   - operation NAMES are globally unique: the name is the wire dispatch key
- *     (the operationName on every request), so a duplicate would make the
- *     mock's dispatch and the coverage attribution ambiguous;
- *   - a role never collides with a REST endpoint role in the same section:
- *     fault/corruption directives address both dictionaries through one
- *     "section.role" key space.
- * A declared `connection`'s cursor contract needs no assert here: the
- * GraphqlPaginatedReadDecl query type makes a paginated operation that
- * cannot page uncompilable at its declaration.
- * `sections` is injectable so the asserts are directly testable; production
- * callers take the registry default, whose record is keyed by the exact
- * SectionGraphqlKey union (an injected synthetic list keeps string keys).
+ * The allEndpoints() sibling for the mock's dispatch table, the coverage tripwire, and the fault-key
+ * universe; frozen the same way. Operation NAMES must be globally unique (the wire dispatch key),
+ * and a role never collides with a REST role in the same section (fault directives share one "section.role" key space).
  */
 export function allGraphqlOps(): Readonly<Record<SectionGraphqlKey, TaggedGraphqlOp>>;
 export function allGraphqlOps(
@@ -235,12 +369,7 @@ export function allGraphqlOps(
         );
       }
       byName.set(op.name, key);
-      Object.freeze(op.outcomes);
-      if (op.permission && typeof op.permission === "object") {
-        Object.freeze(op.permission);
-        Object.freeze(op.permission.repo);
-      }
-      out[key] = Object.freeze({ ...op, section: section.key, role });
+      out[key] = deepFreeze({ ...op, section: section.key, role });
     }
   }
   return Object.freeze(out);

@@ -1,18 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { parseConfig } from "../../src/action/inputs.js";
+import { ok } from "neverthrow";
+import { parseActionConfig } from "../../src/action/inputs.js";
+import { SectionSelection } from "../../src/index.js";
+import { INPUT_DECLS } from "../../src/internal.js";
 
-/**
- * parseConfig() reads inputs from the INPUT_* environment (via
- * @actions/core), so each test sets exactly the env it needs and the
- * afterEach restores every touched key.
- */
+// @actions/core keeps the dashes in INPUT_* names.
 const ENV_KEYS = [
-  "INPUT_TOKEN",
-  "INPUT_REPOSITORY",
-  "INPUT_REQUIRED-SECTIONS",
-  "INPUT_SECTIONS",
+  ...Object.keys(INPUT_DECLS).map((name) => `INPUT_${name.toUpperCase()}`),
+  "GITHUB_TOKEN",
   "GITHUB_REPOSITORY",
+  "GITHUB_SERVER_URL",
+  "GITHUB_RUN_ID",
 ];
+
+/** The environment as the file found it, restored after each test. */
 const saved = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
 
 afterEach(() => {
@@ -25,55 +26,32 @@ afterEach(() => {
   }
 });
 
-function setEnv(inputs: Record<string, string>): void {
-  process.env.INPUT_TOKEN = "t";
-  process.env.INPUT_REPOSITORY = "o/r";
-  delete process.env["INPUT_REQUIRED-SECTIONS"];
-  delete process.env.INPUT_SECTIONS;
-  for (const [key, value] of Object.entries(inputs)) {
-    process.env[`INPUT_${key.toUpperCase()}`] = value;
-  }
-}
-
-describe("required-sections x sections cross-validation", () => {
-  test("rejects a required section excluded by the sections allowlist", () => {
-    setEnv({ "required-sections": "labels", sections: "repository" });
-    const parsed = parseConfig();
-    if (!("error" in parsed)) {
-      throw new Error("expected a rejection");
+describe("parseActionConfig", () => {
+  test("reads the step's inputs and the GITHUB_* context; every unset input takes its declared default", () => {
+    for (const key of ENV_KEYS) {
+      delete process.env[key];
     }
-    expect(parsed.error).toContain('the "required-sections" entry "labels" is excluded');
-    expect(parsed.error).toContain('Add it to the "sections" input');
-  });
-
-  test("names every excluded required section at once", () => {
-    setEnv({ "required-sections": "labels,milestones,repository", sections: "repository" });
-    const parsed = parseConfig();
-    if (!("error" in parsed)) {
-      throw new Error("expected a rejection");
-    }
-    expect(parsed.error).toContain('entries "labels", "milestones" are excluded');
-    expect(parsed.error).not.toContain('"repository"');
-  });
-
-  test("accepts required sections inside the allowlist", () => {
-    setEnv({ "required-sections": "labels", sections: "labels,repository" });
-    const parsed = parseConfig();
-    expect("error" in parsed).toBe(false);
-  });
-
-  test("an empty sections input restricts nothing, so any required section passes", () => {
-    setEnv({ "required-sections": "labels" });
-    const parsed = parseConfig();
-    expect("error" in parsed).toBe(false);
-  });
-
-  test("unknown-name validation still wins over the cross-check", () => {
-    setEnv({ "required-sections": "nope", sections: "repository" });
-    const parsed = parseConfig();
-    if (!("error" in parsed)) {
-      throw new Error("expected a rejection");
-    }
-    expect(parsed.error).toContain('unknown section "nope" in the "required-sections" input');
+    process.env["INPUT_SETTINGS-FILE"] = "conf/only.yml";
+    process.env.GITHUB_TOKEN = "t";
+    process.env.GITHUB_REPOSITORY = "o/r";
+    process.env.GITHUB_SERVER_URL = "https://github.com";
+    process.env.GITHUB_RUN_ID = "42";
+    expect(parseActionConfig()).toEqual(
+      ok({
+        kind: "single",
+        token: "t",
+        mode: INPUT_DECLS.mode.default,
+        onMissingPermission: INPUT_DECLS["on-missing-permission"].default,
+        sections: SectionSelection.ALL,
+        apiVersion: INPUT_DECLS["api-version"].default,
+        privateRepos: INPUT_DECLS["private-repos"].default,
+        privateReport: INPUT_DECLS["private-report"].default,
+        reportPublicKey: "",
+        selfSlug: "o/r",
+        runUrl: "https://github.com/o/r/actions/runs/42",
+        repo: { owner: "o", name: "r", slug: "o/r" },
+        settingsFile: "conf/only.yml",
+      }),
+    );
   });
 });

@@ -1,1214 +1,422 @@
 /**
- * `branches:` section - classic branch protection, Probot schema:
- * [{name, protection: {...} | null}]. The protection PUT requires the four
- * core keys to be present (null is a valid value); protection: null removes
- * protection entirely. Three surfaces are REST-invisible and route through
- * GraphQL instead:
- *   - required_signatures is stripped from the PUT (GitHub silently drops
- *     it) and applied through its own POST/DELETE sub-endpoint;
- *   - force_push_bypassers and required_deployments have no REST field at
- *     all, so both are stripped from the PUT and applied through ONE
- *     updateBranchProtectionRule mutation after it;
- *   - a WILDCARD entry (its name contains one of the characters git
- *     refnames forbid: `*`, `?`, `[`) is invisible to every REST protection
- *     endpoint, so it reconciles entirely through the GraphQL rule
- *     mutations, its protection restricted to the keys with exact GraphQL
- *     twins (GRAPHQL_BOOLEAN_TWINS and the two structured pairs below).
- * The one rules query behind all of this fires only when an entry needs it;
- * a pure-REST declaration issues no GraphQL request at all.
+ * `branches:` section: classic branch protection, [{name, protection: {...} | null}]. Three keys
+ * cannot ride the protection PUT; the one rules query fires only when an entry needs the GraphQL
+ * surface, so a pure-REST declaration issues no GraphQL request at all.
+ *
+ * required_signatures                          -> GitHub's PUT silently drops it; its own POST/DELETE sub-endpoint applies it
+ * force_push_bypassers, required_deployments   -> no REST field at all; one updateBranchProtectionRule mutation applies both
+ * a WILDCARD name (contains `*`, `?`, or `[`)  -> invisible to every REST protection endpoint; the rule mutations, GraphQL-twin keys only
  */
 
+import { err, ok, type Result, safeTry } from "neverthrow";
 import { z } from "zod";
-import { subsetDiff } from "../../engine/diff.js";
-import { type EndpointDecl, expand, repoVariables } from "../contract/endpoints.js";
-import { type GraphqlOpDecl, graphqlOp } from "../contract/graphql.js";
-import { parseLive } from "../contract/live.js";
-import {
-  beginRun,
-  loosen,
-  type SectionContext,
-  type SectionMeta,
-  type SectionModule,
-  type SectionResult,
-  type SectionRun,
-} from "../contract/module.js";
+import { type Delta, deltas, phantomNote, renderPath, subsetDiff } from "../../engine/diff.js";
+import { isPlainObject, isZeroValue } from "../../plain-data.js";
+import { listEntries, type PlainTyped } from "../contract/declared.js";
+import { isDotSegment, matchesRejection } from "../contract/endpoints.js";
+import { type SectionFailure, sectionFailure } from "../contract/errors.js";
+import { identifiedBy } from "../contract/keyed-list.js";
+import { liveByIdentity, liveIdentity } from "../contract/live.js";
+import type { SectionModule } from "../contract/module.js";
 import type { SectionPermission } from "../contract/permissions.js";
+import type { Body, Item, Pinned } from "../contract/pin.js";
+import type { PlainData, Read } from "../contract/plan.js";
+import { layeredList, routed, rule } from "../shared/schema-helpers.js";
+import { dotSegmentNote } from "../shared/snapshot-helpers.js";
+import { ENDPOINTS, MISSING_BRANCH } from "./endpoints.js";
 import {
-  call,
-  callGraphql,
-  listGraphqlConnection,
-  probeAbsent,
-  rejectDuplicates,
-  tryCall,
-} from "../contract/requests.js";
+  type BranchesContext,
+  type BranchesPlan,
+  GRAPHQL,
+  type GraphqlRun,
+  type RuleNode,
+} from "./graphql-ops.js";
+import {
+  fetchRules,
+  fetchRulesForSnapshot,
+  routedKeysSnapshot,
+  wildcardSnapshot,
+} from "./graphql-reads.js";
+import {
+  GRAPHQL_REVIEW_TWINS,
+  GRAPHQL_STATUS_CHECK_TWINS,
+  hasRoutedGraphqlKeys,
+  type RestOnlyProtection,
+  type RoutedProtection,
+  type SplitProtection,
+  WILDCARD_KEY_SET,
+  WILDCARD_KEYS,
+} from "./graphql-vocabulary.js";
+import {
+  justified,
+  planRoutedUpdate,
+  planWildcardEntry,
+  resolveActorIds,
+} from "./graphql-writes.js";
+import { isGetOnlyKey, NULLABLE_CONTROLS } from "./keys.js";
 import {
   type BranchConfig,
   BranchesConfig,
-  type BranchProtectionConfig,
-  parseBypassActor,
+  BranchProtectionConfig,
+  copiedActorName,
+  PROTECTION_MAPPING_KEYS,
+  WILDCARD_NAME,
 } from "./schema.js";
 
-const REQUIRED_PROTECTION_KEYS = [
+/** The classic PUT rejects a payload missing any of these; null is a valid value for each. */
+export const REQUIRED_PROTECTION_KEYS = [
   "required_status_checks",
   "enforce_admins",
   "required_pull_request_reviews",
   "restrictions",
 ] as const;
 
-/**
- * True for a name no literal git branch can carry (refnames forbid `*`, `?`,
- * and `[`), so a wildcard entry can never collide with a literal one.
- */
-export function isWildcardPattern(name: string): boolean {
-  return /[*?[]/.test(name);
-}
-
-// --- The classic-to-GraphQL vocabulary -------------------------------------
-//
-// A wildcard entry keeps the classic snake_case protection vocabulary; these
-// tables are its EXPLICIT translation to the BranchProtectionRule mutation
-// inputs, verified field for field against GitHub's published schema by
-// test/sections/graphql-queries.test.ts, whose twin-superset test asserts
-// the rules query below selects every twin.
-// The e2e mock imports them to project stored REST state into GraphQL rule
-// nodes, so the two views cannot drift.
-
-/** Classic boolean toggles with a same-meaning GraphQL rule field. */
-export const GRAPHQL_BOOLEAN_TWINS = {
-  enforce_admins: "isAdminEnforced",
-  required_linear_history: "requiresLinearHistory",
-  allow_force_pushes: "allowsForcePushes",
-  allow_deletions: "allowsDeletions",
-  block_creations: "blocksCreations",
-  required_conversation_resolution: "requiresConversationResolution",
-  lock_branch: "lockBranch",
-  allow_fork_syncing: "lockAllowsFetchAndMerge",
-  required_signatures: "requiresCommitSignatures",
-} as const;
-
-/** required_pull_request_reviews sub-keys with a GraphQL twin. */
-export const GRAPHQL_REVIEW_TWINS = {
-  required_approving_review_count: "requiredApprovingReviewCount",
-  require_code_owner_reviews: "requiresCodeOwnerReviews",
-  dismiss_stale_reviews: "dismissesStaleReviews",
-  require_last_push_approval: "requireLastPushApproval",
-} as const;
-
-/** required_status_checks sub-keys with a GraphQL twin. */
-export const GRAPHQL_STATUS_CHECK_TWINS = {
-  strict: "requiresStrictStatusChecks",
-  contexts: "requiredStatusCheckContexts",
-} as const;
-
-/** Every protection key a WILDCARD entry may declare. */
-const WILDCARD_KEYS = [
-  ...Object.keys(GRAPHQL_BOOLEAN_TWINS),
-  "required_status_checks",
-  "required_pull_request_reviews",
-  "force_push_bypassers",
-  "required_deployments",
-] as const;
-
-const WILDCARD_KEY_SET: ReadonlySet<string> = new Set(WILDCARD_KEYS);
-
-const permission: SectionPermission = { repo: ["administration"] };
-
-const ENDPOINTS = {
-  getProtection: {
-    route: "GET /repos/{owner}/{repo}/branches/{branch}/protection",
-    statuses: { 200: "the branch protection", 404: "the branch is unprotected or does not exist" },
-  },
-  putProtection: {
-    route: "PUT /repos/{owner}/{repo}/branches/{branch}/protection",
-    statuses: { 200: "protection replaced" },
-    hints: {
-      422: 'Usually a sub-object is missing a required half: "required_status_checks" needs both "strict" and "contexts", "required_pull_request_reviews" values must fit their documented shapes, and "restrictions" needs "users" and "teams" lists (or declare the whole key as null)',
-    },
-  },
-  removeProtection: {
-    route: "DELETE /repos/{owner}/{repo}/branches/{branch}/protection",
-    statuses: { 204: "protection removed" },
-  },
-  // required_signatures lives on its own sub-resource (the protection PUT
-  // silently drops the key), so the declared boolean is applied through
-  // these two calls right after a successful PUT.
-  sigPost: {
-    route: "POST /repos/{owner}/{repo}/branches/{branch}/protection/required_signatures",
-    statuses: { 200: "signed commits now required" },
-  },
-  sigDelete: {
-    route: "DELETE /repos/{owner}/{repo}/branches/{branch}/protection/required_signatures",
-    statuses: { 204: "signed-commit requirement removed" },
-  },
-  // Advisory branch-existence probe: called directly via tryRequest (not
-  // through the enforced helpers), declared here so the dictionary is
-  // complete for downstream mock-route and USED_PATHS derivation. It is
-  // Contents-gated in reality, but that requirement stays OUT of the
-  // section's grant prose because the probe is optional (a token without
-  // Contents just skips the advisory branch-does-not-exist wording).
-  branchProbe: {
-    route: "GET /repos/{owner}/{repo}/branches/{branch}",
-    statuses: { 200: "the branch exists", 404: "no such branch" },
-    permission: { repo: ["contents"] },
-    advisory: true,
-  },
-  // GitHub App bypass actors resolve by slug through this PUBLIC endpoint:
-  // the GraphQL schema offers no app-by-slug lookup (marketplaceListing
-  // covers only listed Apps). CAVEAT, documented rather than hidden: for
-  // Apps created before GitHub's global-id migration the REST node_id may
-  // still be the legacy format, which the mutation accepts with a
-  // deprecation warning in the response extensions; user and team ids
-  // resolve through GraphQL and are always new-format.
-  appLookup: {
-    route: "GET /apps/{app_slug}",
-    statuses: { 200: "the GitHub App", 404: "no App with this slug" },
-    permission: "none",
-  },
-} as const satisfies Record<string, EndpointDecl>;
+/** The PUT's vocabulary by holder path; a declared key outside it that the GET does not echo is noted as never converging, while a documented key the GET omits (an off control, an optional review setting) is drift the PUT resolves. */
+const PROTECTION_VOCABULARY: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+  Object.entries({
+    ...PROTECTION_MAPPING_KEYS,
+    "": Object.keys(BranchProtectionConfig.shape),
+  }).map(([holder, keys]) => [holder, new Set(keys)]),
+);
 
 /**
- * The protection GET body: a mapping, of which this section reads
- * required_signatures BY NAME (its {enabled} wrapper flattens to the boolean
- * the diff compares); every other field rides through flattenProtection as
- * passthrough.
+ * Whether every step of a phantom's path names a key the PUT documents under its holder. The steps
+ * are checked one at a time, so a literal key holding a dot never reads as documented nesting.
  */
-const LiveProtection = z.looseObject({
-  required_signatures: z.looseObject({ enabled: z.boolean() }).optional(),
-});
-
-// --- GraphQL operations -------------------------------------------------------
-
-/**
- * The one rules read: every classic rule (literal and wildcard patterns
- * alike - classic protection IS a BranchProtectionRule upstream), selecting
- * the node id, every translation-table twin, and the force-push allowance
- * actors. Fired only when an entry has a wildcard name or declares a
- * GraphQL-routed key. NOT_FOUND is a tolerated outcome so a fine-grained
- * denial reads as "no rules visible", preserving the section's
- * denial-surfaces-at-the-first-write semantics.
- */
-const RULES_QUERY = graphqlOp<{ owner: string; repo: string }>()({
-  name: "BranchProtectionRules",
-  kind: "read",
-  connection: { path: ["repository", "branchProtectionRules"] },
-  outcomes: {
-    ok: "the repository's classic branch protection rules",
-    NOT_FOUND: "the repository is not visible to the token; read as no rules",
-  },
-  query: `query BranchProtectionRules($owner: String!, $repo: String!, $cursor: String) {
-  repository(owner: $owner, name: $repo) {
-    branchProtectionRules(first: 100, after: $cursor) {
-      nodes {
-        id
-        pattern
-        isAdminEnforced
-        requiresLinearHistory
-        allowsForcePushes
-        allowsDeletions
-        blocksCreations
-        requiresConversationResolution
-        lockBranch
-        lockAllowsFetchAndMerge
-        requiresCommitSignatures
-        requiresStatusChecks
-        requiresStrictStatusChecks
-        requiredStatusCheckContexts
-        requiresApprovingReviews
-        requiredApprovingReviewCount
-        requiresCodeOwnerReviews
-        dismissesStaleReviews
-        requireLastPushApproval
-        requiresDeployments
-        requiredDeploymentEnvironments
-        bypassForcePushAllowances(first: 100) {
-          nodes {
-            actor {
-              __typename
-              ... on User { login }
-              ... on Team { combinedSlug }
-              ... on App { slug }
-            }
-          }
-          pageInfo { hasNextPage }
-        }
-      }
-      pageInfo { hasNextPage endCursor }
+function isProtectionVocabulary(path: Delta["path"]): boolean {
+  let holder = "";
+  for (const step of path) {
+    if (typeof step !== "string" || !(PROTECTION_VOCABULARY.get(holder)?.has(step) ?? false)) {
+      return false;
     }
+    holder = holder === "" ? step : `${holder}.${step}`;
   }
-}`,
-});
-
-/** The repository's GraphQL node id, needed only to CREATE a wildcard rule. */
-const REPO_LOOKUP = graphqlOp<{ owner: string; repo: string }>()({
-  name: "BranchProtectionRepository",
-  kind: "read",
-  outcomes: { ok: "the repository's GraphQL node id" },
-  query: `query BranchProtectionRepository($owner: String!, $repo: String!) {
-  repository(owner: $owner, name: $repo) { id }
-}`,
-});
-
-/**
- * A user actor's NEW-format node id. REST /users/{username} can still carry
- * a legacy node_id for old accounts (the mutation would answer a deprecation
- * warning), so users resolve through GraphQL. The repository selection also
- * routes the read (every repo-addressed read takes $owner/$repo).
- */
-const ACTOR_USER = graphqlOp<{ owner: string; repo: string; login: string }>()({
-  name: "BranchProtectionActorUser",
-  kind: "read",
-  outcomes: {
-    ok: "the user's node id",
-    NOT_FOUND: "no user with this login, or the token cannot see it",
-  },
-  denialHint:
-    "a denial here can also mean the declared force_push_bypassers actor does not exist; check the actor spelling in the settings file",
-  query: `query BranchProtectionActorUser($owner: String!, $repo: String!, $login: String!) {
-  repository(owner: $owner, name: $repo) { id }
-  user(login: $login) { id }
-}`,
-});
-
-/** A team actor's node id, addressed as organization login plus team slug. */
-const ACTOR_TEAM = graphqlOp<{ owner: string; repo: string; org: string; team: string }>()({
-  name: "BranchProtectionActorTeam",
-  kind: "read",
-  outcomes: {
-    ok: "the team's node id",
-    NOT_FOUND: "no organization with this login, or the token cannot see it",
-  },
-  denialHint:
-    "a denial here can also mean the declared force_push_bypassers actor's organization does not exist; check the actor spelling in the settings file",
-  query: `query BranchProtectionActorTeam($owner: String!, $repo: String!, $org: String!, $team: String!) {
-  repository(owner: $owner, name: $repo) { id }
-  organization(login: $org) { team(slug: $team) { id } }
-}`,
-});
-
-/**
- * The three rule mutations. Each payload re-reads the persisted rule, so
- * selecting requiredDeploymentEnvironments IS the post-mutation read-back
- * the silent-drop check needs (GitHub drops names of environments that do
- * not exist without failing the mutation).
- */
-const CREATE_RULE = graphqlOp<{ input: Record<string, unknown> }>()({
-  name: "CreateBranchProtectionRule",
-  kind: "write",
-  outcomes: {
-    ok: "rule created",
-    UNPROCESSABLE: "GitHub rejected the rule (e.g. a duplicate pattern)",
-  },
-  query: `mutation CreateBranchProtectionRule($input: CreateBranchProtectionRuleInput!) {
-  createBranchProtectionRule(input: $input) {
-    branchProtectionRule { id pattern requiresDeployments requiredDeploymentEnvironments }
-  }
-}`,
-});
-
-const UPDATE_RULE = graphqlOp<{ input: Record<string, unknown> }>()({
-  name: "UpdateBranchProtectionRule",
-  kind: "write",
-  outcomes: {
-    ok: "rule updated",
-    NOT_FOUND: "no rule with this node id",
-    UNPROCESSABLE: "GitHub rejected the update",
-  },
-  query: `mutation UpdateBranchProtectionRule($input: UpdateBranchProtectionRuleInput!) {
-  updateBranchProtectionRule(input: $input) {
-    branchProtectionRule { id pattern requiresDeployments requiredDeploymentEnvironments }
-  }
-}`,
-});
-
-const DELETE_RULE = graphqlOp<{ input: Record<string, unknown> }>()({
-  name: "DeleteBranchProtectionRule",
-  kind: "write",
-  outcomes: { ok: "rule deleted", NOT_FOUND: "no rule with this node id" },
-  query: `mutation DeleteBranchProtectionRule($input: DeleteBranchProtectionRuleInput!) {
-  deleteBranchProtectionRule(input: $input) { clientMutationId }
-}`,
-});
-
-const GRAPHQL = {
-  rulesQuery: RULES_QUERY,
-  repoLookup: REPO_LOOKUP,
-  actorUser: ACTOR_USER,
-  actorTeam: ACTOR_TEAM,
-  createRule: CREATE_RULE,
-  updateRule: UPDATE_RULE,
-  deleteRule: DELETE_RULE,
-} as const satisfies Record<string, GraphqlOpDecl>;
-
-/** True when the entry declares a key that must ride the rule mutation. */
-function hasRoutedGraphqlKeys(protection: BranchProtectionConfig | null): boolean {
-  return (
-    protection !== null &&
-    (protection.force_push_bypassers !== undefined || protection.required_deployments !== undefined)
-  );
-}
-
-/** One live rule node as the rules query returns it. */
-type RuleNode = Record<string, unknown>;
-
-/** Per-run GraphQL working state: the rules by pattern, and the two caches. */
-interface GraphqlRun {
-  byPattern: Map<string, RuleNode>;
-  repoId: string | null;
-  actorIds: Map<string, string>;
+  return true;
 }
 
 /**
- * One declared entry paired with its GraphQL proof at classification time: a
- * wildcard entry always carries the run state (its whole reconciliation is
- * the GraphQL surface), a literal entry carries it exactly when it declares
- * a routed key. The tag is built in the ONE place that decides whether the
- * run state exists, so an entry that needs GraphQL without the state being
- * constructed is unrepresentable - no cast, no predicate re-spelling.
+ * The declared keys outside the vocabulary under a documented holder the GET omits entirely: the
+ * phantom stops at the absent holder, so its declared mapping is walked here, holder by holder.
+ * An empty declared value (null, "") is skipped, as the diff skips it.
  */
-type ClassifiedEntry =
-  | { kind: "wildcard"; branch: BranchConfig; graphqlRun: GraphqlRun }
-  | { kind: "literal"; branch: BranchConfig; routed: { graphqlRun: GraphqlRun } | null };
-
-async function fetchRules(
-  ctx: SectionContext,
-  section: SectionMeta,
-): Promise<Map<string, RuleNode>> {
-  const read = await listGraphqlConnection(ctx, section, RULES_QUERY, repoVariables(ctx));
-  const byPattern = new Map<string, RuleNode>();
-  if ("error" in read) {
-    // The one tolerated outcome is the declared NOT_FOUND: a fine-grained
-    // denial reads as "no rules visible" (the probeAbsent posture), keeping
-    // the section's denial-surfaces-at-the-first-write semantics.
-    return byPattern;
-  }
-  for (const node of read.items) {
-    if (typeof node === "object" && node !== null) {
-      const rule = node as RuleNode;
-      // The nested allowance connection is read in one 100-node page; a rule
-      // beyond that would silently truncate, so check would report phantom
-      // drift and apply would shrink the live list. Fail loudly instead.
-      const allowances = rule.bypassForcePushAllowances as
-        | { pageInfo?: { hasNextPage?: unknown } }
-        | undefined;
-      if (allowances?.pageInfo?.hasNextPage === true) {
-        throw new Error(
-          `branches: the live protection rule "${String(rule.pattern)}" allows more than 100 force-push bypass actors, which this section cannot read back completely; trim the live allowance list below 100 to manage it here`,
-        );
-      }
-      byPattern.set(String(rule.pattern), rule);
-    }
-  }
-  return byPattern;
-}
-
-/** The live allowance actors of a rule, flattened back to the declared strings. */
-export function bypassActorStrings(node: RuleNode): string[] {
-  const allowances = (node.bypassForcePushAllowances as { nodes?: unknown } | undefined)?.nodes;
-  if (!Array.isArray(allowances)) {
+function undocumentedKeysUnder(value: unknown, holder: string): string[] {
+  const documented = PROTECTION_VOCABULARY.get(holder);
+  if (!isPlainObject(value) || documented === undefined) {
     return [];
   }
-  const out: string[] = [];
-  for (const allowance of allowances) {
-    const actor = (allowance as { actor?: Record<string, unknown> } | null)?.actor;
-    if (!actor) {
-      continue;
+  return Object.entries(value).flatMap(([key, inner]) => {
+    const path = `${holder}.${key}`;
+    if (documented.has(key)) {
+      return undocumentedKeysUnder(inner, path);
     }
-    if (typeof actor.login === "string") {
-      out.push(actor.login);
-    } else if (typeof actor.combinedSlug === "string") {
-      out.push(actor.combinedSlug);
-    } else if (typeof actor.slug === "string") {
-      out.push(`app/${actor.slug}`);
-    }
-  }
-  return out;
+    return inner === null || inner === undefined || inner === "" ? [] : [path];
+  });
 }
 
 /**
- * Project a live rule node back into the classic snake_case vocabulary, the
- * inverse of translateWildcardProtection: check mode diffs declared keys
- * against this view, and the e2e state test proves the mock's projection of
- * REST state round-trips through it. The two structured keys collapse to
- * null when their umbrella boolean is off - the declared PUT vocabulary's
- * spelling of "off". The real REST GET OMITS an off control entirely
- * (probe-verified on a GraphQL-created minimal rule) rather than nulling
- * it; subsetDiff reads null, absent, and "" as the same empty value, so
- * the two spellings compare identically and null is kept here for the
- * clearer drift message.
+ * The protection passes unknown keys through, so a key GitHub never echoes would re-PUT on every
+ * apply without converging; the note names it beside the drift it causes. An unprotected branch
+ * scans against an empty live object, so the note lands on the run that plans the first PUT.
  */
-export function classicViewOfRule(node: RuleNode): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [classic, twin] of Object.entries(GRAPHQL_BOOLEAN_TWINS)) {
-    out[classic] = node[twin];
-  }
-  out.required_status_checks =
-    node.requiresStatusChecks === true
-      ? {
-          strict: node.requiresStrictStatusChecks,
-          contexts: Array.isArray(node.requiredStatusCheckContexts)
-            ? node.requiredStatusCheckContexts
-            : [],
-        }
-      : null;
-  if (node.requiresApprovingReviews === true) {
-    const reviews: Record<string, unknown> = {};
-    for (const [classic, twin] of Object.entries(GRAPHQL_REVIEW_TWINS)) {
-      reviews[classic] = node[twin];
-    }
-    out.required_pull_request_reviews = reviews;
-  } else {
-    out.required_pull_request_reviews = null;
-  }
-  out.force_push_bypassers = [...bypassActorStrings(node)].sort();
-  out.required_deployments =
-    node.requiresDeployments === true
-      ? {
-          environments: Array.isArray(node.requiredDeploymentEnvironments)
-            ? node.requiredDeploymentEnvironments
-            : [],
-        }
-      : null;
-  return out;
-}
-
-/**
- * Translate a wildcard entry's classic protection into the rule mutation's
- * input fields (minus the two routed keys, which the caller resolves). Shape
- * validation already restricted the keys, so an unknown key here is a bug.
- */
-function translateWildcardProtection(protection: BranchProtectionConfig): Record<string, unknown> {
-  const input: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(protection)) {
-    if (key === "force_push_bypassers" || key === "required_deployments") {
-      continue;
-    }
-    const booleanTwin = GRAPHQL_BOOLEAN_TWINS[key as keyof typeof GRAPHQL_BOOLEAN_TWINS];
-    if (booleanTwin !== undefined) {
-      input[booleanTwin] = value;
-      continue;
-    }
-    if (key === "required_status_checks") {
-      if (value === null) {
-        input.requiresStatusChecks = false;
-      } else {
-        input.requiresStatusChecks = true;
-        const checks = value as Record<string, unknown>;
-        for (const [classic, twin] of Object.entries(GRAPHQL_STATUS_CHECK_TWINS)) {
-          if (classic in checks) {
-            input[twin] = checks[classic];
-          }
-        }
-      }
-      continue;
-    }
-    if (key === "required_pull_request_reviews") {
-      if (value === null) {
-        input.requiresApprovingReviews = false;
-      } else {
-        input.requiresApprovingReviews = true;
-        const reviews = value as Record<string, unknown>;
-        for (const [classic, twin] of Object.entries(GRAPHQL_REVIEW_TWINS)) {
-          if (classic in reviews) {
-            input[twin] = reviews[classic];
-          }
-        }
-      }
-      continue;
-    }
-    throw new Error(`BUG: wildcard protection key "${key}" escaped shape validation`);
-  }
-  return input;
-}
-
-/** The two mutation input fields the required_deployments key declares. */
-function deploymentInputFields(
-  declared: NonNullable<BranchProtectionConfig["required_deployments"]> | null,
-): Record<string, unknown> {
-  if (declared === null) {
-    return { requiresDeployments: false, requiredDeploymentEnvironments: [] };
-  }
-  return { requiresDeployments: true, requiredDeploymentEnvironments: [...declared.environments] };
-}
-
-/**
- * Case-insensitive set equality for the two routed-key lists: GitHub
- * canonicalizes actor and environment names, so a declared "Octocat" reads
- * back as "octocat" and must not drift. Duplicates are rejected upfront by
- * the shape, so sorted-lowercase comparison is exact.
- */
-function sameNamesFold(declared: readonly string[], live: readonly string[]): boolean {
-  if (declared.length !== live.length) {
-    return false;
-  }
-  const a = declared.map((name) => name.toLowerCase()).sort();
-  const b = live.map((name) => name.toLowerCase()).sort();
-  return a.every((name, i) => name === b[i]);
-}
-
-/**
- * The silent-drop check and its siblings: GitHub accepts
- * requiredDeploymentEnvironments names of environments that do not exist and
- * DROPS them without failing the mutation (verified live), so the mutation
- * payload's re-read is compared against the declaration - a dropped name
- * fails the run loudly with the fix, and any other divergence (the re-read
- * is authoritative) fails with its own message rather than reporting the
- * apply as converged. Names compare case-insensitively (GitHub environment
- * names are). The environments section runs before this one, so environments
- * declared in the same settings file exist by the time this check runs.
- */
-function verifyDeploymentReadback(
-  entryName: string,
-  declared: BranchProtectionConfig["required_deployments"],
-  mutationData: Record<string, unknown>,
-  payloadKey: "createBranchProtectionRule" | "updateBranchProtectionRule",
-): void {
-  if (declared === undefined) {
-    return;
-  }
-  const rule = (mutationData[payloadKey] as Record<string, unknown> | undefined)
-    ?.branchProtectionRule as RuleNode | null | undefined;
-  if (typeof rule !== "object" || rule === null) {
-    throw new Error(
-      `branches[${entryName}].protection.required_deployments: the mutation returned no rule to read back, so the applied deployment requirement cannot be verified; re-run the workflow, and retry later if it persists`,
-    );
-  }
-  const echoed = Array.isArray(rule.requiredDeploymentEnvironments)
-    ? (rule.requiredDeploymentEnvironments as unknown[]).map(String)
-    : [];
-  if (declared === null) {
-    if (rule.requiresDeployments === true) {
-      throw new Error(
-        `branches[${entryName}].protection.required_deployments: declared null (not required) but the rule still requires deployments to [${echoed.join(", ")}] after the mutation; re-run the workflow, and report this if it persists`,
-      );
-    }
-    return;
-  }
-  const echoedFold = new Set(echoed.map((name) => name.toLowerCase()));
-  const dropped = declared.environments.filter((name) => !echoedFold.has(name.toLowerCase()));
-  if (dropped.length > 0) {
-    throw new Error(
-      `branches[${entryName}].protection.required_deployments: GitHub silently dropped [${dropped.join(
-        ", ",
-      )}] from the required deployment environments because no environment with that name exists on the repository. Declare the environment in this settings file's environments: section (it applies before branches), or create it on the repository first`,
-    );
-  }
-  if (rule.requiresDeployments !== true || !sameNamesFold(declared.environments, echoed)) {
-    throw new Error(
-      `branches[${entryName}].protection.required_deployments: the settings file requires deployments to [${declared.environments.join(
-        ", ",
-      )}] but after the mutation the rule ${rule.requiresDeployments === true ? `requires [${echoed.join(", ")}]` : "does not require deployments"}; re-run the workflow, and report this if it persists`,
-    );
-  }
-}
-
-/** Drift lines for the two GraphQL-routed keys, shared by both entry kinds. */
-function routedKeyDrift(
+function noteUndocumentedKeys(
+  plan: BranchesPlan,
   prefix: string,
-  protection: BranchProtectionConfig,
-  node: RuleNode | undefined,
+  declared: Record<string, unknown>,
+  live: unknown,
+): void {
+  const phantom = undocumentedPhantoms(declared, live);
+  if (phantom.length > 0) {
+    plan.notes.push(phantomNote(prefix, phantom, "branch protection", "this PUT will re-run"));
+  }
+}
+
+/** The declared keys the GET does not echo and the PUT does not document, as dotted paths for the note. */
+function undocumentedPhantoms(declared: Record<string, unknown>, live: unknown): string[] {
+  return deltas(declared, live).flatMap((delta) => {
+    if (delta.kind !== "phantom") {
+      return [];
+    }
+    return isProtectionVocabulary(delta.path)
+      ? undocumentedKeysUnder(delta.desired, delta.path.join("."))
+      : [renderPath("", delta.path)];
+  });
+}
+
+/** Whether an entry's name is a wildcard pattern, which only the rule mutations reach. */
+export function isWildcardPattern(name: string): boolean {
+  return WILDCARD_NAME.test(name);
+}
+
+// GitHub spells this one list two ways inside required_status_checks and the GET returns both, so a declaration carrying either covers the other.
+const STATUS_CHECK_ALIASES: Readonly<Record<string, string>> = {
+  "required_status_checks.checks": "required_status_checks.contexts",
+  "required_status_checks.contexts": "required_status_checks.checks",
+};
+
+/**
+ * Nothing the replacing PUT would need to preserve: GitHub's default fill under a declared block,
+ * an empty list, or a review-side actor holder with empty lists (GitHub reads it as off and omits
+ * it). Any other nested object is a control that is ON by its presence, `restrictions` included:
+ * an all-empty one restricts pushes to nobody, and the GET omits the key only when unrestricted.
+ */
+function isEmptySetting(key: string, value: unknown): boolean {
+  if (isZeroValue(value)) {
+    return true;
+  }
+  if (isPlainObject(value) && REVIEW_ACTOR_HOLDER_SET.has(key)) {
+    const keys = Object.keys(value);
+    return (
+      keys.length > 0 &&
+      keys.every((inner) => ACTOR_LIST_KEYS.has(inner) && isEmptySetting(inner, value[inner]))
+    );
+  }
+  return false;
+}
+
+/**
+ * The PUT replaces each nested object whole, so every non-empty live value at a path the
+ * declaration omits, at any depth, would be reset by it.
+ */
+function omittedLiveDrift(
+  declared: Record<string, unknown>,
+  live: Record<string, unknown>,
+  prefix: string,
+  path = "",
 ): string[] {
   const drift: string[] = [];
-  const declaredActors = protection.force_push_bypassers;
-  if (declaredActors !== undefined) {
-    const live = node ? [...bypassActorStrings(node)].sort() : [];
-    if (!sameNamesFold(declaredActors, live)) {
-      drift.push(
-        `${prefix}.force_push_bypassers: the settings file declares [${[...declaredActors].sort().join(", ")}] but the live rule allows [${live.join(
-          ", ",
-        )}]; apply will replace the allowance list`,
-      );
-    }
-  }
-  const declaredDeployments = protection.required_deployments;
-  if (declaredDeployments !== undefined) {
-    const liveOn = node?.requiresDeployments === true;
-    const liveEnvs = (
-      Array.isArray(node?.requiredDeploymentEnvironments)
-        ? (node.requiredDeploymentEnvironments as unknown[]).map(String)
-        : []
-    ).sort();
-    if (declaredDeployments === null) {
-      if (liveOn) {
-        drift.push(
-          `${prefix}.required_deployments: declared null (not required) but the live rule requires deployments to [${liveEnvs.join(
-            ", ",
-          )}]; apply will turn the requirement off`,
-        );
+  for (const [key, value] of Object.entries(live)) {
+    const keyPath = path === "" ? key : `${path}.${key}`;
+    if (Object.hasOwn(declared, key)) {
+      const inner = declared[key];
+      if (isPlainObject(inner) && isPlainObject(value)) {
+        drift.push(...omittedLiveDrift(inner, value, prefix, keyPath));
       }
-    } else if (!liveOn || !sameNamesFold(declaredDeployments.environments, liveEnvs)) {
-      drift.push(
-        `${prefix}.required_deployments: the settings file requires deployments to [${[
-          ...declaredDeployments.environments,
-        ]
-          .sort()
-          .join(
-            ", ",
-          )}] but the live rule ${liveOn ? `requires [${liveEnvs.join(", ")}]` : "does not require deployments"}; apply will set the declared list`,
-      );
+      continue;
     }
+    const alias = STATUS_CHECK_ALIASES[keyPath];
+    if (alias !== undefined && Object.hasOwn(declared, alias.slice(alias.lastIndexOf(".") + 1))) {
+      continue;
+    }
+    if (isEmptySetting(key, value)) {
+      continue;
+    }
+    drift.push(
+      `${prefix}.${keyPath}: set live but omitted from the settings file, so apply would REMOVE it; add ${keyPath} to the branch's protection in the settings file to keep it`,
+    );
   }
   return drift;
 }
 
+const permission: SectionPermission = { repo: ["administration"] };
+
+const LiveProtection = z.looseObject({
+  required_signatures: z.looseObject({ enabled: z.boolean() }).optional(),
+});
+
+const LiveBranchSummary = z.looseObject({ name: z.string() });
+
+type _LiveProtectionPin = Pinned<typeof LiveProtection, Body<typeof ENDPOINTS.getProtection>>;
+type _LiveBranchSummaryPin = Pinned<typeof LiveBranchSummary, Item<typeof ENDPOINTS.listProtected>>;
+
 /**
- * Resolve one declared actor string to its GraphQL node id, cached per run
- * under the case-folded string (GitHub canonicalizes actor names, so two
- * spellings are one actor): users and teams through GraphQL (new-format
- * ids), Apps through the public REST lookup (see the appLookup declaration
- * for the legacy-id caveat). The GraphQL reads also select the repository's
- * node id - required anyway to route a repo-addressed read - so a later
- * rule CREATE can reuse it instead of a dedicated lookup.
+ * Built in the ONE place that decides whether the GraphQL run state exists, so no other site re-spells the predicate.
+ * The run rides exactly the entries that need it: a literal entry's protection carries no routed key, so no
+ * shape says "routed keys without the run". Exported for the compile-time controls in branches.test.ts.
  */
-async function resolveActorId(
-  ctx: SectionContext,
-  section: SectionMeta,
-  graphqlRun: GraphqlRun,
-  raw: string,
-): Promise<string> {
-  const cacheKey = raw.toLowerCase();
-  const cached = graphqlRun.actorIds.get(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const actor = parseBypassActor(raw);
-  if (actor === null) {
-    throw new Error(`BUG: force_push_bypassers actor "${raw}" escaped shape validation`);
-  }
-  let id: unknown;
-  if (actor.kind === "user") {
-    const data = await callGraphql(
-      ctx,
-      section,
-      ACTOR_USER,
-      { ...repoVariables(ctx), login: actor.login },
-      { describe: `resolving force-push bypass user "${raw}"` },
-    );
-    adoptRepoId(graphqlRun, data);
-    id = (data.user as Record<string, unknown> | null)?.id;
-  } else if (actor.kind === "team") {
-    const data = await callGraphql(
-      ctx,
-      section,
-      ACTOR_TEAM,
-      { ...repoVariables(ctx), org: actor.org, team: actor.team },
-      { describe: `resolving force-push bypass team "${raw}"` },
-    );
-    adoptRepoId(graphqlRun, data);
-    const team = (data.organization as Record<string, unknown> | null)?.team as Record<
-      string,
-      unknown
-    > | null;
-    if (!team) {
-      throw new Error(
-        `branches: force_push_bypassers actor "${raw}": the organization "${actor.org}" has no team with slug "${actor.team}" (or the token cannot see it); check the actor spelling in the settings file`,
-      );
+export type ClassifiedEntry =
+  | { kind: "wildcard"; branch: BranchConfig; graphqlRun: GraphqlRun }
+  | {
+      kind: "routed";
+      branch: { name: string; protection: PlainTyped<RoutedProtection> };
+      graphqlRun: GraphqlRun;
     }
-    id = team.id;
-  } else {
-    const result = await tryCall(ctx, section, ENDPOINTS.appLookup, {
-      params: { app_slug: actor.slug },
-      describe: `resolving force-push bypass App "${raw}"`,
-    });
-    if ("error" in result) {
-      throw new Error(
-        `branches: force_push_bypassers actor "${raw}": no GitHub App with slug "${actor.slug}" exists; check the actor spelling in the settings file`,
-      );
-    }
-    id = (result.data as Record<string, unknown> | null)?.node_id;
-  }
-  if (typeof id !== "string" || id.length === 0) {
-    throw new Error(
-      `branches: force_push_bypassers actor "${raw}": the ${actor.kind === "app" ? "App lookup" : "GraphQL lookup"} succeeded but returned no node id, so the allowance cannot be applied; re-run the workflow, and report this if it persists`,
-    );
-  }
-  graphqlRun.actorIds.set(cacheKey, id);
-  return id;
+  | {
+      kind: "literal";
+      branch: { name: string; protection: PlainTyped<RestOnlyProtection> | null };
+    };
+
+/** A literal or routed entry's declared protection, once known not to be null. */
+type LiteralProtection = NonNullable<
+  Exclude<ClassifiedEntry, { kind: "wildcard" }>["branch"]["protection"]
+>;
+
+type ProtectionProbe = { data: z.infer<typeof LiveProtection> } | { missing: true };
+
+/** One literal entry's PUT as planned against its probe. */
+interface ProtectionPut {
+  name: string;
+  prefix: string;
+  params: { branch: string };
+  payload: Record<string, PlainData | undefined>;
+  declared: LiteralProtection;
 }
 
-/** Keep the repository node id an actor read already carried. */
-function adoptRepoId(graphqlRun: GraphqlRun, data: Record<string, unknown>): void {
-  const id = (data.repository as Record<string, unknown> | null)?.id;
-  if (graphqlRun.repoId === null && typeof id === "string" && id.length > 0) {
-    graphqlRun.repoId = id;
-  }
+/** The declared signatures toggle beside what the PUT planning learned of the branch. */
+interface SignatureToggle {
+  name: string;
+  prefix: string;
+  params: { branch: string };
+  required: boolean;
+  live: Record<string, unknown> | null;
+  putPlanned: boolean;
 }
 
 /**
- * The rule node whose pattern is `pattern`, refetching the rules once on a
- * miss: a literal branch the REST PUT just protected has a rule node the
- * pre-mutation fetch could not have seen.
+ * A literal-pattern rule the REST reads did not surface as a protected branch: no branch of that
+ * name exists (a pattern needs none), or its protection probe was denied. A literal entry applies
+ * through the REST PUT, which needs the branch, so the rule is noted instead of written. The
+ * pattern appears once and the text stays short, so the rendered header line ("# " prefixed)
+ * stays under 256 chars for patterns up to 54 chars.
  */
-async function ruleNodeFor(
-  ctx: SectionContext,
-  section: SectionMeta,
-  graphqlRun: GraphqlRun,
-  pattern: string,
-): Promise<RuleNode> {
-  let node = graphqlRun.byPattern.get(pattern);
-  if (node === undefined) {
-    graphqlRun.byPattern = await fetchRules(ctx, section);
-    node = graphqlRun.byPattern.get(pattern);
-  }
-  if (node === undefined) {
-    throw new Error(
-      `branches[${pattern}]: the protection was applied but no branch protection rule with that pattern came back from GitHub, so its GraphQL-only fields cannot be set; re-run the workflow, and report this if it persists`,
-    );
-  }
-  return node;
-}
-
-/**
- * Resolve a declared actor list to node ids IN DECLARED ORDER, one lookup at
- * a time (the request log stays deterministic), through the per-run cache.
- */
-async function resolveActorIds(
-  ctx: SectionContext,
-  section: SectionMeta,
-  graphqlRun: GraphqlRun,
-  actors: readonly string[],
-): Promise<string[]> {
-  const ids: string[] = [];
-  for (const actor of actors) {
-    ids.push(await resolveActorId(ctx, section, graphqlRun, actor));
-  }
-  return ids;
-}
-
-/** The mutation input fields for a wildcard entry, routed keys resolved. */
-async function wildcardInputFields(
-  ctx: SectionContext,
-  section: SectionMeta,
-  graphqlRun: GraphqlRun,
-  protection: BranchProtectionConfig,
-): Promise<Record<string, unknown>> {
-  const input = translateWildcardProtection(protection);
-  if (protection.force_push_bypassers !== undefined) {
-    input.bypassForcePushActorIds = await resolveActorIds(
-      ctx,
-      section,
-      graphqlRun,
-      protection.force_push_bypassers,
-    );
-  }
-  if (protection.required_deployments !== undefined) {
-    Object.assign(input, deploymentInputFields(protection.required_deployments));
-  }
-  return input;
-}
-
-const WILDCARD_KEY_ERROR = (name: string, key: string): string =>
-  `the wildcard entry "${name}" declares protection.${key}, which this section does not manage on wildcard rules; only the keys it can round-trip through the GraphQL rule mutations apply here: [${WILDCARD_KEYS.join(
-    ", ",
-  )}]. For actor lists and richer controls, prefer the rulesets section (the modern successor of classic protection)`;
-
-export const branchesSection = {
-  key: "branches",
-  undeclaredDefault: "untouched",
-  permission,
-  endpoints: ENDPOINTS,
-  graphql: GRAPHQL,
-  // The wildcard-entry key sweep composes onto the schema-derived shape HERE,
-  // not in schema.ts: it reads the GraphQL translation tables (WILDCARD_KEYS,
-  // the structured twins), which are this section's own machinery. Wildcard
-  // entries reject every key outside those tables, since nothing else can
-  // reach a wildcard rule.
-  shape: loosen(BranchesConfig).superRefine((declared, refineCtx) => {
-    if (!Array.isArray(declared)) {
-      return;
-    }
-    declared.forEach((entry: BranchConfig, index) => {
-      if (!isWildcardPattern(entry.name) || entry.protection === null) {
-        return;
-      }
-      const protection = entry.protection as Record<string, unknown>;
-      for (const key of Object.keys(protection)) {
-        if (!WILDCARD_KEY_SET.has(key)) {
-          refineCtx.addIssue({
-            code: "custom",
-            path: [index, "protection", key],
-            message: WILDCARD_KEY_ERROR(entry.name, key),
-          });
-        }
-      }
-      // The structured pairs translate NAMED sub-keys only, so an unknown
-      // sub-key on a wildcard entry would be silently lost - reject it with
-      // the same pointer. A non-object value (a scalar or an array, both of
-      // which the classic REST endpoint would reject server-side) is
-      // rejected here too: nothing downstream could translate it.
-      const nested: Array<[string, Record<string, string>]> = [
-        ["required_status_checks", GRAPHQL_STATUS_CHECK_TWINS],
-        ["required_pull_request_reviews", GRAPHQL_REVIEW_TWINS],
-      ];
-      for (const [key, twins] of nested) {
-        const value = protection[key];
-        if (value === null || value === undefined) {
-          continue;
-        }
-        if (typeof value !== "object" || Array.isArray(value)) {
-          refineCtx.addIssue({
-            code: "custom",
-            path: [index, "protection", key],
-            message: `the wildcard entry "${entry.name}" declares protection.${key} as ${Array.isArray(value) ? "a list" : JSON.stringify(value)}, but on a wildcard rule it must be a mapping of its sub-keys [${Object.keys(twins).join(", ")}], or null to turn the control off`,
-          });
-          continue;
-        }
-        for (const subKey of Object.keys(value)) {
-          if (!(subKey in twins)) {
-            refineCtx.addIssue({
-              code: "custom",
-              path: [index, "protection", key, subKey],
-              message: WILDCARD_KEY_ERROR(entry.name, `${key}.${subKey}`),
-            });
-          }
-        }
-      }
-    });
-  }),
-  async run(ctx, desired): Promise<SectionResult> {
-    const run = beginRun(ctx);
-    // Protection is keyed by exact branch name or pattern; two entries for
-    // the same one would overwrite each other's write on every run.
-    rejectDuplicates(
-      this,
-      desired,
-      (b) => b.name,
-      (b) => b.name,
-    );
-    // The one rules read, fired only when an entry needs the GraphQL
-    // surface: a pure-REST declaration issues no GraphQL request at all.
-    // The SAME predicate that gates the fetch classifies the entries, so
-    // every entry that needs the run state gets it attached right here.
-    const needsGraphql = (branch: BranchConfig): boolean =>
-      isWildcardPattern(branch.name) || hasRoutedGraphqlKeys(branch.protection);
-    let entries: ClassifiedEntry[];
-    if (desired.some(needsGraphql)) {
-      const graphqlRun: GraphqlRun = {
-        byPattern: await fetchRules(ctx, this),
-        repoId: null,
-        actorIds: new Map(),
-      };
-      const declaredPatterns = new Set(desired.map((branch) => branch.name));
-      for (const pattern of [...graphqlRun.byPattern.keys()].sort()) {
-        if (isWildcardPattern(pattern) && !declaredPatterns.has(pattern)) {
-          run.result.notes.push(
-            `undeclared classic protection rule "${pattern}" exists on the repo - declare it to manage it (this action never deletes undeclared rules)`,
-          );
-        }
-      }
-      entries = desired.map((branch) =>
-        isWildcardPattern(branch.name)
-          ? { kind: "wildcard", branch, graphqlRun }
-          : {
-              kind: "literal",
-              branch,
-              routed: hasRoutedGraphqlKeys(branch.protection) ? { graphqlRun } : null,
-            },
-      );
-    } else {
-      // No entry satisfies the predicate, so every entry is a plain literal.
-      entries = desired.map((branch) => ({ kind: "literal", branch, routed: null }));
-    }
-    for (const entry of entries) {
-      if (entry.kind === "wildcard") {
-        await runWildcardEntry(this, entry.graphqlRun, entry.branch, run);
-        continue;
-      }
-      await runLiteralEntry(this, entry.routed, entry.branch, run);
-    }
-    return run.result;
-  },
-} satisfies SectionModule<"branches">;
-
-/**
- * Reconcile one literal-branch entry (the REST path plus routed keys).
- * `routed` is the classification-time proof: non-null exactly when the entry
- * declares a GraphQL-routed key, carrying the per-run GraphQL state. The
- * destructure below drops the pair's type-level link on purpose: this
- * section never needs an apply-only ctx capability, so narrowing happens on
- * `result.check` alone, and the pair still arrived correlated through `run`.
- */
-async function runLiteralEntry(
-  section: SectionModule<"branches">,
-  routed: { graphqlRun: GraphqlRun } | null,
-  branch: BranchConfig,
-  run: SectionRun,
-): Promise<void> {
-  const { ctx, result } = run;
-  if (branch.protection === null) {
-    const probe = await probeAbsent(ctx, section, ENDPOINTS.getProtection, {
-      params: { branch: branch.name },
-    });
-    if ("missing" in probe) {
-      return;
-    }
-    if (result.check) {
-      result.drift.push(
-        `branches[${branch.name}]: protected live but the settings file declares protection: null; apply will remove the protection`,
-      );
-    } else {
-      await call(ctx, section, ENDPOINTS.removeProtection, { params: { branch: branch.name } });
-      result.changes.push(`removed protection from "${branch.name}"`);
-    }
-    return;
-  }
-  // The routed keys never ride the REST payload: GitHub's protection PUT
-  // silently DROPS required_signatures (its sub-endpoint applies it), and
-  // force_push_bypassers/required_deployments have no REST field at all
-  // (one rule mutation applies both).
-  const {
-    required_signatures: requiredSignatures,
-    force_push_bypassers: forcePushBypassers,
-    required_deployments: requiredDeployments,
-    ...payload
-  } = branch.protection;
-  // The classic API rejects payloads missing the core keys; fill nulls.
-  for (const key of REQUIRED_PROTECTION_KEYS) {
-    if (!(key in payload)) {
-      payload[key] = null;
-    }
-  }
-  if (result.check) {
-    const probe = await probeAbsent(ctx, section, ENDPOINTS.getProtection, {
-      params: { branch: branch.name },
-    });
-    if ("missing" in probe) {
-      // Protection 404s for a missing BRANCH too. The branch probe is
-      // advisory: only a definitive 404 flips the message (other errors,
-      // e.g. a token without Contents read, fall back to the plain
-      // unprotected reading rather than misreporting or failing).
-      const branchProbe = await ctx.api.tryRequest(
-        "GET",
-        expand(ENDPOINTS.branchProbe, ctx, { branch: branch.name }),
-      );
-      if ("error" in branchProbe && branchProbe.error.status === 404) {
-        result.drift.push(
-          `branches[${branch.name}]: declared in the settings file but the branch does not exist on the repo, so apply cannot protect it; create the branch, or remove it from the settings file`,
-        );
-      } else {
-        result.drift.push(
-          `branches[${branch.name}]: unprotected live but the settings file declares protection; apply will protect it`,
-        );
-      }
-    } else {
-      // GET shapes booleans as {enabled: bool}; compare declared keys
-      // against a flattened view. The routed keys were destructured off the
-      // payload above; required_signatures is the one with a REST read to
-      // diff against, the other two diff against the GraphQL rule below.
-      // The parse pins the one field read BY NAME (required_signatures'
-      // {enabled} wrapper); everything else flattens generically.
-      const live = flattenProtection(
-        parseLive(
-          section,
-          ENDPOINTS.getProtection,
-          LiveProtection,
-          probe.data,
-          `branch "${branch.name}"`,
-        ),
-      );
-      // The protection GET OMITS required_signatures entirely when
-      // signed commits are not required, so an absent live field means
-      // false; normalize before the diff so declared false does not
-      // read as drift.
-      if (!("required_signatures" in live)) {
-        live.required_signatures = false;
-      }
-      const declaredRest: Record<string, unknown> = { ...payload };
-      for (const key of REQUIRED_PROTECTION_KEYS) {
-        if (!(key in branch.protection)) {
-          delete declaredRest[key];
-        }
-      }
-      if (requiredSignatures !== undefined) {
-        declaredRest.required_signatures = requiredSignatures;
-      }
-      result.drift.push(...subsetDiff(declaredRest, live, `branches[${branch.name}].protection`));
-      result.drift.push(
-        ...routedKeyDrift(
-          `branches[${branch.name}].protection`,
-          branch.protection,
-          routed?.graphqlRun.byPattern.get(branch.name),
-        ),
-      );
-      // Apply null-fills the four required keys, REMOVING live settings
-      // the declaration omits - surface that as drift, not silence.
-      for (const key of REQUIRED_PROTECTION_KEYS) {
-        if (!(key in branch.protection) && live[key] != null && live[key] !== false) {
-          result.drift.push(
-            `branches[${branch.name}].protection.${key}: set live but omitted from the settings file, so apply would REMOVE it; add ${key} to the branch's protection in the settings file to keep it`,
-          );
-        }
-      }
-    }
-    return;
-  }
-  // Actor resolution comes BEFORE the destructive PUT: a misspelled actor
-  // must fail the entry while the live protection is still untouched, not
-  // after the PUT already replaced it. Resolution is read-only.
-  // (forcePushBypassers implies routed; the conjunct carries that fact to
-  // the type checker.)
-  const resolvedBypassIds =
-    routed !== null && forcePushBypassers !== undefined
-      ? await resolveActorIds(ctx, section, routed.graphqlRun, forcePushBypassers)
-      : undefined;
-  await call(ctx, section, ENDPOINTS.putProtection, {
-    params: { branch: branch.name },
-    payload,
-    describe: `replacing protection for branch "${branch.name}"`,
-  });
-  // The declared toggle is applied once the PUT has ensured the
-  // protection (and with it the sub-resource) exists; an undeclared
-  // toggle leaves the live requirement alone.
-  if (requiredSignatures === true) {
-    await call(ctx, section, ENDPOINTS.sigPost, {
-      params: { branch: branch.name },
-      describe: `requiring signed commits on branch "${branch.name}"`,
-    });
-  } else if (requiredSignatures === false) {
-    await call(ctx, section, ENDPOINTS.sigDelete, {
-      params: { branch: branch.name },
-      describe: `removing the signed-commit requirement from branch "${branch.name}"`,
-    });
-  }
-  if (routed !== null) {
-    // The entry declared a routed key, so the classification attached the
-    // run state; the rule node itself may be fresh (the PUT above just
-    // created it), which the one-refetch lookup covers.
-    const node = await ruleNodeFor(ctx, section, routed.graphqlRun, branch.name);
-    const input: Record<string, unknown> = { branchProtectionRuleId: node.id };
-    if (resolvedBypassIds !== undefined) {
-      input.bypassForcePushActorIds = resolvedBypassIds;
-    }
-    if (requiredDeployments !== undefined) {
-      Object.assign(input, deploymentInputFields(requiredDeployments));
-    }
-    const data = await callGraphql(
-      ctx,
-      section,
-      UPDATE_RULE,
-      { input },
-      { describe: `setting the GraphQL-only protection fields of branch "${branch.name}"` },
-    );
-    verifyDeploymentReadback(branch.name, requiredDeployments, data, "updateBranchProtectionRule");
-  }
-  result.changes.push(`applied protection to "${branch.name}"`);
-}
-
-/** Reconcile one wildcard entry, entirely through the GraphQL rule surface. */
-async function runWildcardEntry(
-  section: SectionModule<"branches">,
-  graphqlRun: GraphqlRun,
-  branch: BranchConfig,
-  run: SectionRun,
-): Promise<void> {
-  const { ctx, result } = run;
-  const pattern = branch.name;
-  const node = graphqlRun.byPattern.get(pattern);
-  if (branch.protection === null) {
-    if (node === undefined) {
-      return;
-    }
-    if (result.check) {
-      result.drift.push(
-        `branches[${pattern}]: a live rule matches this pattern but the settings file declares protection: null; apply will delete the rule`,
-      );
-      return;
-    }
-    await callGraphql(
-      ctx,
-      section,
-      DELETE_RULE,
-      { input: { branchProtectionRuleId: node.id } },
-      { describe: `deleting the protection rule "${pattern}"` },
-    );
-    graphqlRun.byPattern.delete(pattern);
-    result.changes.push(`deleted protection rule "${pattern}"`);
-    return;
-  }
-  if (result.check) {
-    if (node === undefined) {
-      result.drift.push(
-        `branches[${pattern}]: no live rule matches this pattern but the settings file declares protection; apply will create the rule`,
-      );
-      return;
-    }
-    const declared: Record<string, unknown> = { ...branch.protection };
-    delete declared.force_push_bypassers;
-    delete declared.required_deployments;
-    result.drift.push(
-      ...subsetDiff(declared, classicViewOfRule(node), `branches[${pattern}].protection`),
-    );
-    result.drift.push(
-      ...routedKeyDrift(`branches[${pattern}].protection`, branch.protection, node),
-    );
-    return;
-  }
-  const fields = await wildcardInputFields(ctx, section, graphqlRun, branch.protection);
-  if (node !== undefined) {
-    const data = await callGraphql(
-      ctx,
-      section,
-      UPDATE_RULE,
-      { input: { branchProtectionRuleId: node.id, ...fields } },
-      { describe: `updating the protection rule "${pattern}"` },
-    );
-    verifyDeploymentReadback(
-      pattern,
-      branch.protection.required_deployments,
-      data,
-      "updateBranchProtectionRule",
-    );
-    result.changes.push(`updated protection rule "${pattern}"`);
-    return;
-  }
-  if (graphqlRun.repoId === null) {
-    const data = await callGraphql(ctx, section, REPO_LOOKUP, repoVariables(ctx), {
-      describe: "resolving the repository's GraphQL node id",
-    });
-    const id = (data.repository as Record<string, unknown> | null)?.id;
-    if (typeof id !== "string" || id.length === 0) {
-      throw new Error(
-        "branches: the repository lookup returned no GraphQL node id, so no protection rule can be created; re-run the workflow, and retry later if it persists",
-      );
-    }
-    graphqlRun.repoId = id;
-  }
-  const data = await callGraphql(
-    ctx,
-    section,
-    CREATE_RULE,
-    { input: { repositoryId: graphqlRun.repoId, pattern, ...fields } },
-    { describe: `creating the protection rule "${pattern}"` },
+function unreachableLiteralRuleNote(pattern: string): string {
+  return (
+    `branches[${pattern}]: rule kept out of the snapshot: REST read no protected branch by this ` +
+    "name (the branch is missing, or its protection is unreadable); create the branch or fix the " +
+    "grant, then snapshot again"
   );
-  verifyDeploymentReadback(
-    pattern,
-    branch.protection.required_deployments,
-    data,
-    "createBranchProtectionRule",
+}
+
+function wildcardKeyError(name: string, key: string): string {
+  return (
+    `the wildcard entry "${name}" declares protection.${key}, which this section does not manage on wildcard rules; ` +
+    `only the keys it can round-trip through the GraphQL rule mutations apply here: [${WILDCARD_KEYS.join(", ")}]. ` +
+    "For actor lists and richer controls, prefer the rulesets section (the modern successor of classic protection)"
   );
-  // The mutation payload's rule is NOT cached into graphqlRun.byPattern: it carries
-  // only the read-back fields, not a full rules-query node, and duplicate
-  // rejection means no later entry can look this pattern up anyway.
-  result.changes.push(`created protection rule "${pattern}"`);
 }
 
 /**
- * GET /protection wraps booleans as {url, enabled} and expands actor lists
- * (restrictions, dismissal_restrictions, bypass_pull_request_allowances)
- * into user/team/app OBJECTS, while the PUT shape uses login/slug strings.
- * Unwrap both so check mode compares like with like. Exported so the e2e
- * state tests assert their protectionFromPut transformer inverts this exact
- * function (not a lookalike copy).
+ * The keys a wildcard entry declares that the rule mutations cannot round-trip, each as its path
+ * steps under protection. The structured pairs translate NAMED sub-keys only, so an unknown sub-key
+ * would be silently lost; the schema already holds each pair to a mapping or null.
+ */
+function wildcardKeysOutsideVocabulary(protection: Record<string, unknown>): string[][] {
+  const outside: string[][] = [];
+  for (const key of Object.keys(protection)) {
+    if (!WILDCARD_KEY_SET.has(key)) {
+      outside.push([key]);
+    }
+  }
+  const nested: Array<[string, Record<string, string>]> = [
+    ["required_status_checks", GRAPHQL_STATUS_CHECK_TWINS],
+    ["required_pull_request_reviews", GRAPHQL_REVIEW_TWINS],
+  ];
+  for (const [key, twins] of nested) {
+    const value = protection[key];
+    if (!isPlainObject(value)) {
+      continue;
+    }
+    for (const subKey of Object.keys(value)) {
+      if (!(subKey in twins)) {
+        outside.push([key, subKey]);
+      }
+    }
+  }
+  return outside;
+}
+
+/**
+ * The declared protection a live GET body reads back as: flattenProtection's PUT vocabulary with
+ * every top-level control that is off dropped, since the replacing PUT resets an omitted control
+ * to off anyway.
+ */
+export function protectionSnapshot(live: Record<string, unknown>): BranchProtectionConfig {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(flattenProtection(live))) {
+    if (value !== false && value !== null && value !== undefined) {
+      out[key] = value;
+    }
+  }
+  // The engine validates the assembled document, so this cast is the projection boundary.
+  return out as BranchProtectionConfig;
+}
+
+function startGraphqlRun(ctx: BranchesContext): Read<GraphqlRun> {
+  return fetchRules(ctx).map((rules) => ({
+    rules,
+    repoId: null,
+    actorIds: new Map(),
+    lateActors: [],
+  }));
+}
+
+/**
+ * GET /protection wraps booleans as {url, enabled} and expands actor lists into user/team/app
+ * OBJECTS, while the PUT shape uses login/slug strings; both unwrap so check compares like with
+ * like. Exported so the e2e state tests can assert their protectionFromPut inverts this exact function.
  */
 export function flattenProtection(live: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(live)) {
-    out[key] = flattenValue(value);
+  const out = flattenValue(live) as Record<string, unknown>;
+  const checks = out.required_status_checks;
+  if (isPlainObject(checks)) {
+    out.required_status_checks = putStatusChecks(checks);
   }
   return out;
 }
 
-const ACTOR_NAME_KEYS = ["login", "slug"] as const;
+/**
+ * The required status checks in the PUT's spelling, applied to the live body and the declared
+ * payload alike so both sides compare equal: "any App may report this check" reads back as app_id
+ * null but the PUT takes -1 (an omitted app_id lets GitHub pin whichever App reported last), and
+ * the PUT still requires `contexts` beside `checks`, so a body carrying only `checks` (a mock
+ * storing a PUT verbatim) gets the names derived from it.
+ */
+function putStatusChecks<T extends Record<string, unknown>>(status: T): T {
+  if (!Array.isArray(status.checks)) {
+    return status;
+  }
+  const checks = status.checks.map((check) =>
+    isPlainObject(check) && check.app_id === null ? { ...check, app_id: -1 } : check,
+  );
+  const contexts = Array.isArray(status.contexts)
+    ? status.contexts
+    : checks.flatMap((check) =>
+        isPlainObject(check) && typeof check.context === "string" ? [check.context] : [],
+      );
+  return { ...status, checks, contexts };
+}
+
 const ACTOR_LIST_KEYS = new Set(["users", "teams", "apps"]);
+
+/**
+ * GitHub matches a login or slug in any case and reads back its own spelling, so the compare folds
+ * every actor list on both sides; the PUT still carries the file's spelling and the snapshot GitHub's.
+ *   declared users: [Octocat]  vs  live users: [octocat]  -> clean
+ */
+function foldActorNames(protection: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(protection)) {
+    if (ACTOR_LIST_KEYS.has(key) && Array.isArray(value)) {
+      out[key] = value.map((name) => (typeof name === "string" ? name.toLowerCase() : name));
+    } else {
+      out[key] = isPlainObject(value) ? foldActorNames(value) : value;
+    }
+  }
+  return out;
+}
+
+// GitHub serves these two holders only when they name someone (an all-empty one is "no restriction" and the GET omits the key); the top-level restrictions is NOT one of them.
+const REVIEW_ACTOR_HOLDERS = ["dismissal_restrictions", "bypass_pull_request_allowances"] as const;
+
+// The string-keyed view for the walks whose keys are plain strings.
+const REVIEW_ACTOR_HOLDER_SET: ReadonlySet<string> = new Set(REVIEW_ACTOR_HOLDERS);
+
+/**
+ * A live review block without a holder reads as the all-empty holder, so a declared empty one is
+ * clean and a declared actor diffs against an empty list instead of a missing field. Compare-only:
+ * the snapshot writes the GET's own shape. `restrictions` stays as read, since an all-empty one is
+ * a restriction that lets nobody push, ON by its presence.
+ */
+function withEmptyReviewHolders(live: Record<string, unknown>): Record<string, unknown> {
+  const reviews = live.required_pull_request_reviews;
+  if (!isPlainObject(reviews)) {
+    return live;
+  }
+  const filled = { ...reviews };
+  for (const holder of REVIEW_ACTOR_HOLDERS) {
+    filled[holder] ??= { users: [], teams: [], apps: [] };
+  }
+  return { ...live, required_pull_request_reviews: filled };
+}
 
 function flattenValue(value: unknown): unknown {
   if (typeof value !== "object" || value === null) {
@@ -1229,22 +437,464 @@ function flattenValue(value: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const [key, inner] of Object.entries(record)) {
     if (ACTOR_LIST_KEYS.has(key) && Array.isArray(inner)) {
-      out[key] = inner.map((actor) => {
-        if (typeof actor === "object" && actor !== null) {
-          for (const nameKey of ACTOR_NAME_KEYS) {
-            const name = (actor as Record<string, unknown>)[nameKey];
-            if (typeof name === "string") {
-              return name;
-            }
-          }
-        }
-        return actor;
-      });
-    } else if (key.endsWith("_url") || key === "url") {
-      // URLs never appear in the PUT shape; drop to avoid noise.
-    } else {
-      out[key] = flattenValue(inner);
+      out[key] = inner.map((actor) => copiedActorName(actor) ?? actor);
+      continue;
     }
+    if (isGetOnlyKey(key)) {
+      // The GET-only vocabulary at any depth (keys.ts); the schema refuses the same keys in a declaration.
+      continue;
+    }
+    out[key] = flattenValue(inner);
   }
   return out;
 }
+
+/**
+ * The REST PUT's body: GitHub's PUT silently DROPS required_signatures and the other two routed
+ * keys have no REST field at all, so none of them rides it; the core keys are present (null when
+ * the file omits one) and the status checks are in the PUT's spelling.
+ */
+function restPayload(protection: LiteralProtection): Record<string, PlainData | undefined> {
+  const {
+    required_signatures: _signatures,
+    force_push_bypassers: _bypassers,
+    required_deployments: _deployments,
+    ...payload
+  } = protection;
+  for (const key of REQUIRED_PROTECTION_KEYS) {
+    if (!(key in payload)) {
+      payload[key] = null;
+    }
+  }
+  if (isPlainObject(payload.required_status_checks)) {
+    payload.required_status_checks = putStatusChecks(payload.required_status_checks);
+  }
+  return payload;
+}
+
+/**
+ * The drift a replacing PUT resolves: the declared values that differ from the live ones, and the
+ * live settings the declaration omits, which the PUT would remove. The undocumented-key note lands
+ * here too.
+ */
+function replacingPutDrift(
+  plan: BranchesPlan,
+  put: ProtectionPut,
+  live: Record<string, unknown>,
+): readonly [string, ...string[]] | null {
+  const declaredRest: Record<string, unknown> = { ...put.payload };
+  for (const key of REQUIRED_PROTECTION_KEYS) {
+    if (!(key in put.declared)) {
+      delete declaredRest[key];
+    }
+  }
+  // Both sides compare in GitHub's spelling; the PUT payload keeps the file's.
+  const declaredView = foldActorNames(declaredRest);
+  const liveView = withEmptyReviewHolders(foldActorNames(live));
+  noteUndocumentedKeys(plan, put.prefix, declaredView, liveView);
+  // The PUT replaces the whole protection, so live settings the declaration omits are REMOVED by
+  // it: drift, not silence. The signature toggle is the one live field the PUT never touches.
+  const { required_signatures: _liveSignatures, ...liveRest } = liveView;
+  return justified([
+    ...subsetDiff(declaredView, liveView, put.prefix),
+    ...omittedLiveDrift(declaredView, liveRest, put.prefix),
+  ]);
+}
+
+/**
+ * The protection PUT the probe calls for, if any: the first PUT on an unprotected branch (a missing
+ * branch is refused first), or the replacing PUT when the live protection drifts. Answers the live
+ * view the signature toggle compares against, null when unprotected, and whether a PUT was planned.
+ */
+async function planProtectionPut(
+  ctx: BranchesContext,
+  plan: BranchesPlan,
+  put: ProtectionPut,
+  probe: ProtectionProbe,
+): Promise<Result<{ live: Record<string, unknown> | null; putPlanned: boolean }, SectionFailure>> {
+  return safeTry(async function* () {
+    const { name, prefix, params, payload } = put;
+    if ("missing" in probe) {
+      // Protection 404s for a missing BRANCH too; the advisory probe tells the two apart. A denied probe
+      // is a 404 "Not Found" as well (fine-grained tokens conceal denied reads), so only GitHub's own
+      // body counts and a denial keeps the plain unprotected reading.
+      const branchProbe = yield* ctx.read.branchProbe.tryCall(z.unknown(), { params });
+      if ("error" in branchProbe && matchesRejection(MISSING_BRANCH, branchProbe.error)) {
+        // The same failure the PUT raises without the Contents grant, so the outcome does not depend on it.
+        return err(sectionFailure("refused", `branches[${name}]: ${MISSING_BRANCH.advice}`));
+      }
+      noteUndocumentedKeys(plan, prefix, payload, {});
+      plan.ops.push({
+        role: "putProtection",
+        params,
+        payload,
+        describe: `replacing protection for branch "${name}"`,
+        drift: [
+          `branches[${name}]: unprotected live but the settings file declares protection; apply will protect it`,
+        ],
+        change: `applied protection to "${name}"`,
+      });
+      return ok({ live: null, putPlanned: true });
+    }
+    const live = flattenProtection(probe.data);
+    // The protection GET OMITS required_signatures entirely when signed commits are not required,
+    // so an absent live field means false; normalized so declared false does not read as drift.
+    if (!("required_signatures" in live)) {
+      live.required_signatures = false;
+    }
+    const drift = replacingPutDrift(plan, put, live);
+    if (drift === null) {
+      return ok({ live, putPlanned: false });
+    }
+    plan.ops.push({
+      role: "putProtection",
+      params,
+      payload,
+      describe: `replacing protection for branch "${name}"`,
+      drift,
+      change: `applied protection to "${name}"`,
+    });
+    return ok({ live, putPlanned: true });
+  });
+}
+
+/**
+ * The toggle applies through its sub-endpoint once the PUT has ensured the protection (and with it
+ * the sub-resource) exists, and again after a planned PUT, since GitHub does not document whether
+ * the PUT preserves it.
+ */
+function planSignatureToggle(plan: BranchesPlan, toggle: SignatureToggle): void {
+  const { name, prefix, params, required, live, putPlanned } = toggle;
+  const sigDrift = subsetDiff(
+    { required_signatures: required },
+    { required_signatures: live?.required_signatures ?? false },
+    prefix,
+  );
+  if (sigDrift.length === 0 && putPlanned) {
+    sigDrift.push(
+      `${prefix}.required_signatures: re-applied after the protection PUT (GitHub does not document whether the PUT preserves it)`,
+    );
+  }
+  const drift = justified(sigDrift);
+  if (drift === null) {
+    return;
+  }
+  if (required) {
+    plan.ops.push({
+      role: "sigPost",
+      params,
+      describe: `requiring signed commits on branch "${name}"`,
+      drift,
+      change: `required signed commits on "${name}"`,
+    });
+    return;
+  }
+  plan.ops.push({
+    role: "sigDelete",
+    params,
+    describe: `removing the signed-commit requirement from branch "${name}"`,
+    drift,
+    change: `removed the signed-commit requirement from "${name}"`,
+  });
+}
+
+/** A literal entry's operations in order: the PUT (or the removal), the signatures toggle, the routed update. */
+async function planLiteralEntry(
+  ctx: BranchesContext,
+  entry: Exclude<ClassifiedEntry, { kind: "wildcard" }>,
+  plan: BranchesPlan,
+): Promise<Result<void, SectionFailure>> {
+  return safeTry(async function* () {
+    const { branch } = entry;
+    const params = { branch: branch.name };
+    const prefix = `branches[${branch.name}].protection`;
+    const probe = yield* ctx.read.getProtection.probeAbsent(LiveProtection, {
+      params,
+      describe: `branch "${branch.name}"`,
+    });
+    if (branch.protection === null) {
+      if ("missing" in probe) {
+        return ok(undefined);
+      }
+      plan.ops.push({
+        role: "removeProtection",
+        params,
+        drift: [
+          `branches[${branch.name}]: protected live but the settings file declares protection: null; apply will remove the protection`,
+        ],
+        change: `removed protection from "${branch.name}"`,
+      });
+      return ok(undefined);
+    }
+    const put: ProtectionPut = {
+      name: branch.name,
+      prefix,
+      params,
+      payload: restPayload(branch.protection),
+      declared: branch.protection,
+    };
+    const { live, putPlanned } = yield* await planProtectionPut(ctx, plan, put, probe);
+    const requiredSignatures = branch.protection.required_signatures;
+    // An undeclared toggle leaves the live requirement alone.
+    if (requiredSignatures !== undefined) {
+      planSignatureToggle(plan, {
+        name: branch.name,
+        prefix,
+        params,
+        required: requiredSignatures,
+        live,
+        putPlanned,
+      });
+    }
+    if (entry.kind === "routed") {
+      planRoutedUpdate(ctx, entry.graphqlRun, plan, {
+        name: branch.name,
+        protection: entry.branch.protection,
+        prefix,
+        putPlanned,
+      });
+    }
+    return ok(undefined);
+  });
+}
+
+/**
+ * A declared protection as every surface reads it: null under a control whose PUT spelling of off it is
+ * (keys.ts NULLABLE_CONTROLS) is that control off. GitHub's GET answers `false` there and the rule mutation
+ * has no null for off, so the one reading is `false`; the settings file keeps what its author wrote.
+ */
+function nullReadAsOff(
+  protection: PlainTyped<SplitProtection> | null,
+): PlainTyped<SplitProtection> | null {
+  if (protection === null) {
+    return null;
+  }
+
+  const read = { ...protection };
+  for (const control of NULLABLE_CONTROLS) {
+    if (read[control] === null) {
+      read[control] = false;
+    }
+  }
+  return read;
+}
+
+/**
+ * The entries by the surface they apply through. The first entry that needs the GraphQL surface
+ * starts the one rules read, ahead of every REST probe; a pure-REST declaration never starts it,
+ * so no separate predicate gates the fetch.
+ */
+async function classifyEntries(
+  ctx: BranchesContext,
+  branches: readonly PlainTyped<BranchConfig>[],
+): Promise<Result<{ entries: ClassifiedEntry[]; graphqlRun: GraphqlRun | null }, SectionFailure>> {
+  return safeTry(async function* () {
+    let graphqlRun: GraphqlRun | null = null;
+    const entries: ClassifiedEntry[] = [];
+    for (const branch of branches) {
+      const protection = nullReadAsOff(branch.protection);
+      if (isWildcardPattern(branch.name)) {
+        graphqlRun ??= yield* startGraphqlRun(ctx);
+        entries.push({ kind: "wildcard", branch: { name: branch.name, protection }, graphqlRun });
+      } else if (hasRoutedGraphqlKeys(protection)) {
+        graphqlRun ??= yield* startGraphqlRun(ctx);
+        entries.push({ kind: "routed", branch: { name: branch.name, protection }, graphqlRun });
+      } else {
+        entries.push({ kind: "literal", branch: { name: branch.name, protection } });
+      }
+    }
+    return ok({ entries, graphqlRun });
+  });
+}
+
+/** A note per live wildcard rule the file does not declare: this action never deletes undeclared rules. */
+function undeclaredRuleNotes(
+  graphqlRun: GraphqlRun,
+  branches: readonly { name: string }[],
+): string[] {
+  const declaredPatterns = new Set(branches.map((branch) => branch.name));
+  return [...(graphqlRun.rules?.keys() ?? [])]
+    .sort()
+    .filter((pattern) => isWildcardPattern(pattern) && !declaredPatterns.has(pattern))
+    .map(
+      (pattern) =>
+        `undeclared classic protection rule "${pattern}" exists on the repo - declare it to manage it (this action never deletes undeclared rules)`,
+    );
+}
+
+/**
+ * Every actor a planned mutation resolves at execution resolves ahead of the plan's FIRST write,
+ * whichever entry it belongs to: a misspelled actor fails while every branch's live protection
+ * is still untouched, and the mutations' thunks then find the ids cached.
+ */
+function withActorsResolvedFirst(
+  ctx: BranchesContext,
+  graphqlRun: GraphqlRun,
+  ops: BranchesPlan["ops"],
+): BranchesPlan["ops"] {
+  const [lead, ...rest] = ops;
+  if (graphqlRun.lateActors.length === 0 || lead === undefined) {
+    return ops;
+  }
+  return [
+    {
+      ...lead,
+      before: async (exec) =>
+        (await resolveActorIds(ctx, exec, graphqlRun, graphqlRun.lateActors)).map(() => undefined),
+    },
+    ...rest,
+  ];
+}
+
+/**
+ * A literal entry per listed branch whose protection probe answers and whose own rule the rules
+ * read carries. A branch only a wildcard rule matches is left to that rule's entry, since a
+ * literal entry here would create a second rule on apply.
+ */
+async function literalSnapshotEntries(
+  ctx: BranchesContext,
+  listed: readonly { name: string }[],
+  rules: ReadonlyMap<string, RuleNode>,
+): Promise<Result<BranchConfig[], SectionFailure>> {
+  return safeTry(async function* () {
+    const entries: BranchConfig[] = [];
+    for (const { name } of listed) {
+      const probe = yield* ctx.read.getProtection.probeAbsent(LiveProtection, {
+        params: { branch: name },
+        describe: `branch "${name}"`,
+      });
+      if ("missing" in probe) {
+        continue;
+      }
+      const rule = rules.get(name);
+      if (rule === undefined) {
+        continue;
+      }
+      entries.push({
+        name,
+        protection: { ...protectionSnapshot(probe.data), ...routedKeysSnapshot(rule) },
+      });
+    }
+    return ok(entries);
+  });
+}
+
+/**
+ * The wildcard rules as entries in connection order, never sorted (GitHub applies overlapping
+ * wildcard rules in creation order, which the connection lists, and apply creates the entries in
+ * file order), and a note per literal rule no written entry covers.
+ */
+function wildcardSnapshotEntries(
+  rules: ReadonlyMap<string, RuleNode>,
+  written: ReadonlySet<string>,
+): { entries: BranchConfig[]; notes: string[] } {
+  const entries: BranchConfig[] = [];
+  const notes: string[] = [];
+  for (const [pattern, rule] of rules) {
+    if (isWildcardPattern(pattern)) {
+      entries.push({ name: pattern, protection: wildcardSnapshot(rule) });
+    } else if (!written.has(pattern)) {
+      notes.push(unreachableLiteralRuleNote(pattern));
+    }
+  }
+  return { entries, notes };
+}
+
+export const branchesSection = {
+  // Branch names and patterns are verbatim keys; two entries for one would overwrite each other's write on every run.
+  ...identifiedBy("branches", "name", "branch"),
+  undeclaredDefault: "untouched",
+  permission,
+  endpoints: ENDPOINTS,
+  graphql: GRAPHQL,
+  // The wildcard key sweep composes HERE, not in schema.ts: it reads the GraphQL translation tables,
+  // which are this section's own machinery, and nothing outside them can reach a wildcard rule.
+  shape: routed(layeredList(BranchesConfig)).check(
+    rule((declared, refineCtx) => {
+      // The routed shape parsed one of the two forms; under the wrapper an issue's path starts at `entries`.
+      const wrapped = !Array.isArray(declared);
+      const entries = listEntries(declared as BranchConfig[] | { entries: BranchConfig[] });
+      const at = (index: number, ...rest: string[]): (string | number)[] => [
+        ...(wrapped ? ["entries"] : []),
+        index,
+        ...rest,
+      ];
+      entries.forEach((entry: BranchConfig, index) => {
+        // The entry, its name, or its protection may be raw or missing beside its own shape issue; a regex would
+        // coerce the name (`[object Object]` wildcards), and a non-mapping protection holds no keys to sweep.
+        if (
+          !isPlainObject(entry) ||
+          typeof entry.name !== "string" ||
+          !isWildcardPattern(entry.name)
+        ) {
+          return;
+        }
+        const protection = entry.protection;
+        if (!isPlainObject(protection)) {
+          return;
+        }
+        for (const steps of wildcardKeysOutsideVocabulary(protection)) {
+          refineCtx.addIssue({
+            code: "custom",
+            path: at(index, "protection", ...steps),
+            message: wildcardKeyError(entry.name, steps.join(".")),
+          });
+        }
+      });
+    }),
+  ),
+  async plan(ctx, desired): Promise<Result<BranchesPlan, SectionFailure>> {
+    return safeTry(async function* () {
+      const branches = listEntries(desired);
+      const plan: BranchesPlan = { ops: [], notes: [], drift: [] };
+      const { entries, graphqlRun } = yield* await classifyEntries(ctx, branches);
+      if (graphqlRun !== null) {
+        plan.notes.push(...undeclaredRuleNotes(graphqlRun, branches));
+      }
+      for (const entry of entries) {
+        if (entry.kind === "wildcard") {
+          await planWildcardEntry(ctx, entry.graphqlRun, entry.branch, plan);
+          continue;
+        }
+        yield* await planLiteralEntry(ctx, entry, plan);
+      }
+      if (graphqlRun !== null) {
+        plan.ops = withActorsResolvedFirst(ctx, graphqlRun, plan.ops);
+      }
+      return ok(plan);
+    });
+  },
+  // The listing also names branches only a ruleset protects, whose classic protection probe answers
+  // 404: nothing to declare here. The engine notes the denial that 404 could also be when every
+  // listed branch answers it. The rules read is unconditional, unlike plan()'s: it is the only view
+  // of the wildcard rules and of the two routed keys, and it names which rule protects a branch.
+  async snapshot(ctx) {
+    const section = this;
+    return safeTry(async function* () {
+      const listed = yield* ctx.read.listProtected.listAll(LiveBranchSummary, {
+        query: { protected: "true" },
+      });
+      // Git refnames are exact, so the fold is the name itself.
+      yield* liveByIdentity(
+        section,
+        "protected branch",
+        listed,
+        (branch) => branch.name,
+        (branch) => liveIdentity(branch.name),
+      );
+      // A branch named "." or ".." is set aside before the read by its name, and counts as written so the rules walk adds no second note.
+      const undeclarable = listed.filter((branch) => isDotSegment(branch.name));
+      const declarable = listed.filter((branch) => !isDotSegment(branch.name));
+      const rules = yield* fetchRulesForSnapshot(ctx);
+      const literal = yield* await literalSnapshotEntries(ctx, declarable, rules);
+      const written = new Set([...literal, ...undeclarable].map((entry) => entry.name));
+      const wildcard = wildcardSnapshotEntries(rules, written);
+      const entries = [...literal, ...wildcard.entries];
+      const leftOut = undeclarable.flatMap(
+        (branch) => dotSegmentNote(`branches[${branch.name}]`, [branch.name]) ?? [],
+      );
+      const notes = [...leftOut, ...wildcard.notes];
+      return ok({ value: entries.length === 0 ? undefined : entries, notes });
+    });
+  },
+} satisfies SectionModule<"branches", typeof ENDPOINTS, typeof GRAPHQL>;

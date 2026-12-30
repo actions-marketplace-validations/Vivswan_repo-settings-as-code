@@ -1,32 +1,23 @@
 /**
- * The mock GitHub API server: one fresh node:http server per scenario,
- * listening on an ephemeral port. All request logic lives in the pure
- * pipeline (routes.ts and the modules it stitches: dispatch, grading, chaos,
- * core-paths, handlers over contract.ts); this file is the transport shell
- * that parses the incoming request, hands it to the pipeline, records the
- * log/violation, and serializes the response.
+ * The transport shell over the pure pipeline in routes.ts: one fresh node:http server per scenario on an ephemeral port.
  *
- * node:http (which bun implements) rather than Bun.serve, for one load-bearing
- * capability: the connection_drop fault needs the raw socket so it can destroy
- * the connection before any response bytes leave - a TRUE network failure the
- * client sees as a socket error, which Bun.serve's fetch-shaped handler cannot
- * produce (its closest approximation, an erroring response stream, delivered a
- * clean empty 500 under bun 1.3.6 and kills the server process outright under
- * 1.3.14).
- *
- * The MockHandle a caller receives exposes the base URL to point the action's
- * client at, the live MockState (to seed or assert against), and the request
- * and violation logs the runner checks after the run.
+ * node:http rather than Bun.serve for one load-bearing capability: the connection_drop fault needs the raw socket to
+ * destroy before any response bytes leave, a TRUE network failure the client sees as a socket error. Bun.serve's closest
+ * approximation is an erroring response stream:
+ *   bun 1.3.6   -> a clean empty 500
+ *   bun 1.3.14  -> kills the server process outright
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { type Scenario, settingsYamlFor } from "../schema.js";
+import { type Scenario, settingsYamlFor } from "../scenario.js";
 import { assertFaultKeys } from "./chaos.js";
 import {
   type CorruptOption,
   type FaultOption,
   type LoggedRequest,
   newPipelineRunState,
+  type PipelineResult,
+  type PipelineRunState,
   type WorkingState,
 } from "./contract.js";
 import { assertGraphqlHandlerCompleteness, assertHandlerCompleteness } from "./handlers.js";
@@ -34,51 +25,62 @@ import { runPipeline } from "./routes.js";
 import { mockSodiumReady } from "./secrets.js";
 import { buildMultiState, buildState, type MultiMockState, type MultiRepoSpec } from "./state.js";
 
-/** Extra knobs beyond the scenario: the GHES prefix and the chaos directive. */
 export interface ServerOptions {
   /** GHES-style path prefix every request must carry (e.g. "/api/v3"). */
   basePrefix?: string;
-  /** Corrupt the first response of one endpoint, to prove loud client failure. */
+
+  /** One chaos corruption, addressed by the same key as a fault; assertFaultKeys refuses an unknown key at construction. */
   corrupt?: CorruptOption;
-  /** Transport-level faults injected on the first matching requests. */
+
+  /** Transport faults by endpoint key; assertFaultKeys refuses an unknown or duplicate key at construction. */
   faults?: FaultOption[];
 }
 
-/** The live server: where to reach it, its state, its logs, and how to stop. */
 export interface MockHandle {
+  /** The FULL base the runner points GITHUB_API_URL at, GHES prefix included; the runner appends nothing. */
   url: string;
-  /**
-   * The working state, discriminated exactly as the pipeline carries it:
-   * single-repo (`working.state`) XOR multi-repo (`working.multi`). Tests
-   * seed or assert against the narrowed side directly.
-   */
+
+  /** The live state the handlers mutate, shared with the pipeline, so a test can assert what a request stored. */
   working: WorkingState;
+
+  /** Every request in arrival order, violations and faults included; the runner's rules match against it. */
   requests: LoggedRequest[];
+
+  /** Mock-contract violations in arrival order; a scenario with any fails. */
   violations: string[];
-  /**
-   * How many times each injected fault key actually FIRED (key -> count), live
-   * over the run. A fuzz/scenario consumer asserts non-vacuity against it: an
-   * injected fault whose key never appears here targeted a route the run never
-   * reached, so the iteration proved nothing about fault handling.
-   */
+
+  /** Live fire count per injected fault key; a key never appearing here never reached its fault hook, so the iteration proved nothing about fault handling, and fuzz and scenario consumers assert non-vacuity against it. */
   faultCounts: ReadonlyMap<string, number>;
+
   /**
-   * Arm the check-mode write barrier for all SUBSEQUENT requests. One-way (no
-   * exit): the convergence re-run spawns a check-mode child against this same
-   * already-running server, whose scenario is still apply-mode, so the runner
-   * calls this before the re-run to make an unexpected write a violation.
+   * One-way: the convergence re-run spawns a check-mode child against this same apply-mode server, so the runner arms
+   * the barrier before the re-run to make an unexpected write a violation.
    */
   enterCheckMode(): void;
+
   stop(): Promise<void>;
 }
 
-/**
- * Convert a scenario's multi-repo declaration into the buildMultiState inputs:
- * each target's settings object is serialized to the raw YAML the contents
- * endpoint serves (settingsYamlFor; null settings -> null, the no-file case).
- * Discovery-pool slugs and per-repo specs are unioned by buildMultiState.
- * Returns undefined for a single-repo scenario.
- */
+/** What the request handler reads and appends per request; `checkModeOverride` is enterCheckMode()'s one-way flip. */
+interface ServerRun {
+  scenario: Scenario;
+  working: WorkingState;
+  options: ServerOptions;
+  runState: PipelineRunState;
+  requests: LoggedRequest[];
+  violations: string[];
+  checkModeOverride: boolean;
+}
+
+/** One request as the pipeline reads it: the URL parsed, the query flattened, the headers normalized, the body read. */
+interface Incoming {
+  url: URL;
+  query: Record<string, string>;
+  headers: Headers;
+  body: unknown;
+}
+
+/** A null settings object stays null: the no-file case contentsResponse answers 404 for. */
 function multiStateFor(scenario: Scenario): MultiMockState | undefined {
   if (!scenario.repos && !scenario.discovery) {
     return undefined;
@@ -94,218 +96,6 @@ function multiStateFor(scenario: Scenario): MultiMockState | undefined {
   return buildMultiState(repos, scenario.discovery?.pool, scenario.owner_kind);
 }
 
-/**
- * Start a mock server for one scenario. The state is materialized from the
- * scenario's live_state overlay; the server listens on port 0 (an OS-assigned
- * free port) so many scenarios can run concurrently without contention. The
- * returned `url` is the FULL base the runner points GITHUB_API_URL at,
- * including the GHES prefix when the scenario opts into one - the runner
- * appends nothing. Async because the caller must not see the handle before
- * the listener is bound (the port is OS-assigned).
- */
-export async function startMockServer(
-  scenario: Scenario,
-  options: ServerOptions = {},
-): Promise<MockHandle> {
-  // Fail loudly at construction if either handler table has drifted from its
-  // declaration dictionary, before any request is served.
-  assertHandlerCompleteness();
-  assertGraphqlHandlerCompleteness();
-  // Reject fault/corrupt directives naming unknown endpoints or duplicate faults.
-  assertFaultKeys(options.faults, options.corrupt);
-  // libsodium init, awaited ONCE here: the secret-family PUT handlers unseal
-  // synchronously (the Handler contract is synchronous by design), so the
-  // WASM must be ready before the first request can arrive.
-  await mockSodiumReady();
-
-  // Multi-repo scenarios run per-slug state; single-repo scenarios keep the one
-  // MockState. The discriminated `working` carries exactly one, and the
-  // pipeline dispatches on its mode.
-  const multi = multiStateFor(scenario);
-  const working: WorkingState = multi
-    ? { mode: "multi", multi }
-    : { mode: "single", state: buildState(scenario.live_state, scenario.owner_kind) };
-  const requests: LoggedRequest[] = [];
-  const violations: string[] = [];
-  // All mutable per-run pipeline state (chaos/fault counts + barrier bookkeeping)
-  // from one factory, so a new field cannot be omitted at the call site below.
-  const runState = newPipelineRunState();
-  // One-way override flipped by enterCheckMode(); ORed with the scenario mode.
-  let checkModeOverride = false;
-
-  const server = createServer((req, res) => {
-    void handleRequest(req, res);
-  });
-
-  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    try {
-      // req.url is the path + query; the base is only for URL's parser.
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const query: Record<string, string> = {};
-      for (const [k, v] of url.searchParams) {
-        query[k] = v;
-      }
-      const headers = headersFrom(req);
-      const body = await readBody(req);
-
-      const result = runPipeline(
-        {
-          method: req.method ?? "GET",
-          rawPath: url.pathname,
-          query,
-          rawQuery: url.search.replace(/^\?/, ""),
-          headers,
-          body,
-        },
-        {
-          scenario,
-          working,
-          basePrefix: options.basePrefix,
-          corrupt: options.corrupt,
-          faults: options.faults,
-          ...runState,
-          checkMode: scenario.inputs?.mode === "check" || checkModeOverride,
-        },
-      );
-
-      // Mark responses that are deliberately off the OpenAPI contract so the
-      // validator skips them ENTIRELY (status and body):
-      //   - ANY wire override (chaos raw text, the connection drop): derived
-      //     from `wire` presence here, not the constructor's offSpecBody flag,
-      //     so a future wire kind cannot forget to opt out of validation;
-      //   - synthetic transport faults (rate-limit 403 / 429 / connection drop),
-      //     whose statuses no per-endpoint spec lists;
-      //   - any response to a request that asked for a RAW media type: the raw
-      //     Accept header (e.g. the settings-file fetch) returns file TEXT, not
-      //     the JSON content-object the spec documents. Keying this on the
-      //     REQUEST media type - not an endpoint name - means every future raw
-      //     endpoint inherits the exemption automatically.
-      const rawMediaType = (headers.get("accept") ?? "").includes(".raw");
-      const offSpec = result.wire !== undefined || result.offSpecBody || rawMediaType;
-      result.log.offSpec = offSpec;
-      // SNAPSHOT the body: handlers return LIVE state objects (ok(state.repo),
-      // in-place Object.assigns), and validateLog runs at scenario end, so
-      // logging by reference would let a later mutation retroactively rewrite an
-      // earlier logged body. structuredClone freezes what was actually sent.
-      result.log.responseBody = offSpec ? undefined : structuredClone(result.response.body);
-      requests.push(result.log);
-      if (result.violation) {
-        violations.push(result.violation);
-      }
-
-      // connection_drop: destroy the raw socket before ANY response bytes
-      // leave - no status line, no headers. The client sees a genuine
-      // socket-level network failure (undici rejects the fetch itself), which
-      // its retry machinery treats as retryable; a fault budget that outlasts
-      // the retries surfaces as a hard connectivity failure. Destroying
-      // pre-response is deliberate: bytes flushed before the destroy would
-      // let the client resolve the response head and then silently deliver
-      // the truncated (here: empty) body as a SUCCESS - octokit swallows the
-      // body-read failure - so a mid-body drop would not fail at all, let
-      // alone retry. The intent line labels the trace; nothing else of this
-      // fault is observable in-process.
-      if (result.wire?.kind === "drop") {
-        console.log(
-          `[mock] injecting connection drop (intentional fault, expected in passing runs) for ${req.method} ${url.pathname}`,
-        );
-        req.socket.destroy();
-        return;
-      }
-
-      const status = result.response.status;
-      if (result.wire?.kind === "raw") {
-        // Chaos invalid_json: send the raw unparseable text verbatim.
-        sendBody(res, status, { "content-type": "application/json" }, result.wire.text);
-        return;
-      }
-      const extraHeaders = result.response.headers ?? {};
-      if (result.response.body === null || result.response.body === undefined) {
-        res.writeHead(status, extraHeaders);
-        res.end();
-        return;
-      }
-      sendBody(
-        res,
-        status,
-        { "content-type": "application/json", ...extraHeaders },
-        JSON.stringify(result.response.body),
-      );
-    } catch (error) {
-      // A connection the CLIENT tore down mid-request (the runner killing a
-      // timed-out child) is not a mock bug: there is nobody to answer and
-      // nothing to report. `destroyed` alone is too broad - node auto-destroys
-      // a fully-consumed request stream, so it must be paired with !complete
-      // (the read was cut short) to keep a genuine post-read handler bug loud.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (
-        (req.destroyed && !req.complete) ||
-        code === "ECONNRESET" ||
-        code === "ERR_STREAM_PREMATURE_CLOSE"
-      ) {
-        return;
-      }
-      // A pipeline/serialization bug must not kill the server process (every
-      // later scenario request would see ECONNREFUSED and mask the real
-      // fault) - but it must not hide behind an ordinary 500 either (a
-      // scenario expecting failure would pass on it), so it is recorded as a
-      // violation, which fails the scenario loudly.
-      violations.push(
-        `mock request handling failed for ${req.method} ${req.url}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      console.error("[mock] request handling failed:", error);
-      if (!res.headersSent) {
-        res.writeHead(500);
-      }
-      res.end();
-    }
-  }
-
-  await new Promise<void>((resolve) => {
-    server.listen(0, resolve);
-  });
-  const address = server.address();
-  if (address === null || typeof address !== "object") {
-    throw new Error("BUG: mock server has no bound TCP port");
-  }
-
-  // The prefix is part of the base URL the client is pointed at, so every
-  // request the client makes carries it (which is exactly what the pipeline's
-  // prefix check expects).
-  const base = `http://localhost:${address.port}`;
-  return {
-    url: options.basePrefix ? `${base}${options.basePrefix}` : base,
-    working,
-    requests,
-    violations,
-    faultCounts: runState.faultCounts,
-    enterCheckMode() {
-      checkModeOverride = true;
-    },
-    async stop() {
-      // Force-close like Bun.serve's stop(true): sever kept-alive client
-      // connections so the close callback cannot hang on an idle socket.
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    },
-  };
-}
-
-/** Write one complete response with an explicit Content-Length. */
-function sendBody(
-  res: ServerResponse,
-  status: number,
-  headers: Record<string, string>,
-  body: string,
-): void {
-  res.writeHead(status, { ...headers, "content-length": String(Buffer.byteLength(body)) });
-  res.end(body);
-}
-
-/** The incoming node header map as the case-insensitive Headers the pipeline reads. */
 function headersFrom(req: IncomingMessage): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -323,12 +113,7 @@ function headersFrom(req: IncomingMessage): Headers {
   return headers;
 }
 
-/**
- * Parse the request body: JSON when the method carries one and the body is
- * non-empty, otherwise undefined. A malformed JSON body from the CLIENT (not
- * the chaos hook, which corrupts the SERVER side) is surfaced as the raw text
- * so a handler/pipeline can still log it rather than throwing here.
- */
+/** A malformed JSON body from the CLIENT surfaces as the raw text, so the pipeline can log it instead of throwing here. */
 async function readBody(req: IncomingMessage): Promise<unknown> {
   if (req.method === "GET" || req.method === "HEAD") {
     return undefined;
@@ -346,4 +131,220 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     return text;
   }
+}
+
+/** req.url is the path + query; the base is only for URL's parser. */
+async function parseIncoming(req: IncomingMessage): Promise<Incoming> {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const query: Record<string, string> = {};
+  for (const [k, v] of url.searchParams) {
+    query[k] = v;
+  }
+  return { url, query, headers: headersFrom(req), body: await readBody(req) };
+}
+
+/**
+ * Off-contract responses are skipped by the validator entirely. Derived from `wire` presence rather than the
+ * constructor's flag, so a future wire kind cannot forget to opt out; keyed on the REQUEST media type, so every raw
+ * endpoint inherits the skip. The body is cloned: handlers return live state objects and validateLog runs at scenario
+ * end, so logging by reference would let a later mutation rewrite an earlier logged body.
+ */
+function recordResult(run: ServerRun, result: PipelineResult, headers: Headers): void {
+  const rawMediaType = (headers.get("accept") ?? "").includes(".raw");
+  const offSpec = result.wire !== undefined || result.offSpecBody || rawMediaType;
+  result.log.offSpec = offSpec;
+  result.log.responseBody = offSpec ? undefined : structuredClone(result.response.body);
+  run.requests.push(result.log);
+  if (result.violation) {
+    run.violations.push(result.violation);
+  }
+}
+
+/**
+ * GitHub announces the page after this one as `Link: <url>; rel="next"`, the one header the client's walk reads. The
+ * URL is the request's own, host and prefix included, with `page` advanced, so the client never composes a page URL.
+ */
+function nextLink(
+  req: IncomingMessage,
+  url: URL,
+  nextPage: number | undefined,
+): Record<string, string> {
+  if (nextPage === undefined) {
+    return {};
+  }
+  const next = new URL(`${url.pathname}${url.search}`, `http://${req.headers.host ?? "localhost"}`);
+  next.searchParams.set("page", String(nextPage));
+  return { link: `<${next.href}>; rel="next"` };
+}
+
+function sendBody(
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string>,
+  body: string,
+): void {
+  res.writeHead(status, { ...headers, "content-length": String(Buffer.byteLength(body)) });
+  res.end(body);
+}
+
+/**
+ * A dropped connection is destroyed before any bytes leave on purpose: a flushed response head lets the client resolve
+ * it, and octokit swallows the body-read failure, delivering the truncated body as a SUCCESS. The log line labels the
+ * trace; nothing else of this fault is observable.
+ */
+function writeResult(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  result: PipelineResult,
+): void {
+  if (result.wire?.kind === "drop") {
+    console.log(
+      `[mock] injecting connection drop (intentional fault, expected in passing runs) for ${req.method} ${url.pathname}`,
+    );
+    req.socket.destroy();
+    return;
+  }
+
+  const status = result.response.status;
+  if (result.wire?.kind === "raw") {
+    sendBody(res, status, { "content-type": "application/json" }, result.wire.text);
+    return;
+  }
+
+  const extraHeaders = {
+    ...result.response.headers,
+    ...nextLink(req, url, result.response.nextPage),
+  };
+  if (result.response.body === null || result.response.body === undefined) {
+    res.writeHead(status, extraHeaders);
+    res.end();
+    return;
+  }
+
+  sendBody(
+    res,
+    status,
+    { "content-type": "application/json", ...extraHeaders },
+    JSON.stringify(result.response.body),
+  );
+}
+
+/**
+ * A connection the CLIENT tore down mid-request (the runner killing a timed-out child) has nobody to answer.
+ * `destroyed` alone is too broad: node auto-destroys a fully consumed request stream, so it is paired with !complete
+ * to keep a genuine post-read handler bug loud.
+ */
+function isClientTeardown(req: IncomingMessage, error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return (
+    (req.destroyed && !req.complete) ||
+    code === "ECONNRESET" ||
+    code === "ERR_STREAM_PREMATURE_CLOSE"
+  );
+}
+
+/**
+ * A crash here would make every later request ECONNREFUSED and mask the real fault, and an ordinary 500 would let a
+ * failure-expecting scenario pass on it, so a handling failure becomes a violation that fails the scenario loudly.
+ */
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  run: ServerRun,
+): Promise<void> {
+  try {
+    const incoming = await parseIncoming(req);
+    const result = runPipeline(
+      {
+        method: req.method ?? "GET",
+        rawPath: incoming.url.pathname,
+        query: incoming.query,
+        rawQuery: incoming.url.search.replace(/^\?/, ""),
+        headers: incoming.headers,
+        body: incoming.body,
+      },
+      {
+        scenario: run.scenario,
+        working: run.working,
+        basePrefix: run.options.basePrefix,
+        corrupt: run.options.corrupt,
+        faults: run.options.faults,
+        ...run.runState,
+        checkMode: run.scenario.inputs?.mode === "check" || run.checkModeOverride,
+      },
+    );
+    recordResult(run, result, incoming.headers);
+    writeResult(req, res, incoming.url, result);
+  } catch (error) {
+    if (isClientTeardown(req, error)) {
+      return;
+    }
+
+    run.violations.push(
+      `mock request handling failed for ${req.method} ${req.url}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    console.error("[mock] request handling failed:", error);
+    if (!res.headersSent) {
+      res.writeHead(500);
+    }
+    res.end();
+  }
+}
+
+/** Port 0 so many scenarios run concurrently without contention. */
+export async function startMockServer(
+  scenario: Scenario,
+  options: ServerOptions = {},
+): Promise<MockHandle> {
+  assertHandlerCompleteness();
+  assertGraphqlHandlerCompleteness();
+  assertFaultKeys(options.faults, options.corrupt);
+  // Awaited once here: the secret-family PUT handlers unseal synchronously, so the WASM must be ready before the first request.
+  await mockSodiumReady();
+
+  const multi = multiStateFor(scenario);
+  const run: ServerRun = {
+    scenario,
+    working: multi
+      ? { mode: "multi", multi }
+      : { mode: "single", state: buildState(scenario.live_state, scenario.owner_kind) },
+    options,
+    runState: newPipelineRunState(),
+    requests: [],
+    violations: [],
+    checkModeOverride: false,
+  };
+  const server = createServer((req, res) => {
+    void handleRequest(req, res, run);
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address !== "object") {
+    throw new Error("BUG: mock server has no bound TCP port");
+  }
+
+  const base = `http://localhost:${address.port}`;
+  return {
+    url: options.basePrefix ? `${base}${options.basePrefix}` : base,
+    working: run.working,
+    requests: run.requests,
+    violations: run.violations,
+    faultCounts: run.runState.faultCounts,
+    enterCheckMode() {
+      run.checkModeOverride = true;
+    },
+    async stop() {
+      // Sever kept-alive client connections so close() cannot hang on an idle socket.
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
 }

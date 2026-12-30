@@ -1,0 +1,56 @@
+# Repo-owned, never overwritten by sync. The release gate: what qualifies a release but is too slow or too
+# network-bound to run on every merge. One definition, two callers, so the schedule cannot pass what the release
+# PR would fail:
+#   managed ci.yml  -> the release-please PR and a workflow_dispatch, required under all-green there
+#   nightly.yml     -> every scheduled night, folded into its report job (a red gate files the nightly issue)
+# The caller's contract: no inputs, no secrets, permissions capped at contents: read, every job bounded.
+# A job past its timeout is CANCELLED, not failed; both callers count cancelled as red.
+
+name: Release gate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # The deep fuzz PR CI only samples (checks.yml runs 25 iterations); nightly.yml's call makes this the nightly
+  # fuzz too. nightly-fuzz.yml is the dispatched seeded replay, with its own issue stream.
+  fuzz:
+    runs-on: ubuntu-latest
+    # The fuzz run is bounded below this value, so a hang surfaces as a failure with its artifacts, not a cancel.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      # The fuzzer validates every drawn document against the built, gitignored schema.
+      - name: Build the schema
+        run: bun run build:schema
+      - name: Fuzz
+        run: timeout 50m bun test/e2e/fuzz.ts --iterations 300
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-fuzz-${{ github.run_attempt }}
+          path: test/e2e/.artifacts/
+          # upload-artifact skips hidden paths by default, and .artifacts is one: without this the step uploads nothing.
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The release talks to GitHub's API as it is today, not as the pinned descriptor remembers it: the lockstep tests
+  # against the latest @octokit/openapi, @octokit/openapi-webhooks, and @octokit/graphql-schema releases fail here
+  # when a path the action uses is gone or a selected field retired (.github/scripts/nightly-steps.ts probe-schema).
+  upstream-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - name: Probe the latest OpenAPI descriptor and GraphQL schema
+        run: bun .github/scripts/nightly-steps.ts probe-schema

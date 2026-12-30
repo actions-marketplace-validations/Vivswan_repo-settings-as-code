@@ -1,74 +1,55 @@
 /**
- * Emits lib/settings.schema.json from the zod single source in src/schema.ts
- * (run by build:schema). z.toJSONSchema does the heavy lifting - .describe()
- * strings become descriptions, .meta({id}) names the definitions, strict
- * objects close with additionalProperties: false - and this script supplies
- * the publication posture around it:
- * - plain (strip) objects are OPENED by deleting the additionalProperties:
- *   false zod emits for them (the passthrough-first forward-compatibility
- *   tenet: GitHub-bound bodies must accept future fields; only strictObject
- *   declarations stay closed, exactly like the runtime);
- * - the root document is hoisted into definitions.SettingsFile behind a
- *   top-level $ref, the layout editors and the previous generator produced;
- * - the stable $id is stamped (see SCHEMA_ID below);
- * - definitions are sorted so the committed file diffs deterministically.
+ * Emits lib/settings.schema.json from the zod single source in src/schema.ts (build:schema). z.toJSONSchema does the
+ * heavy lifting and the docs files supply the descriptions (lib/schema-descriptions.ts); this script adds the
+ * publication posture:
+ *
+ *   open() objects         -> OPENED: the additionalProperties zod emits for their catchall is deleted, since
+ *                             GitHub-bound bodies must accept future fields; only strictObject declarations stay
+ *                             closed, like the runtime
+ *   format keywords        -> DELETED: every format zod emits goes, whether ajv-formats judges it by a grammar the runtime
+ *                             does not share ("uri" refuses non-ASCII hosts and spaces new URL() takes; "date-time" rounds
+ *                             a long fractional second into an invalid :60) or JSON Schema does not define it at all
+ *                             ("includes", from zod 4.6.0's folding of string checks); zod's pattern beside it stays and is the grammar
+ *   defaulted keys         -> OPTIONAL: io: "input" describes the file, not the parsed output, so a key the slice
+ *                             fills at parse (a ruleset's target) stays out of required and keeps its default keyword
+ *   root layout            -> zod's own, passed through verbatim
+ *   $id                    -> stamped (SCHEMA_ID); definitions sorted so the built file is deterministic
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { SettingsFile } from "../../src/schema.js";
+import { SCHEMA_DESCRIPTIONS } from "../../src/sections/docs-registry.js";
+import { schemaNode } from "../../src/sections/shared/schema-node.js";
+import { attachDescriptions, type JsonSchemaNode } from "./lib/schema-descriptions.js";
+import { SCHEMA_ID } from "./lib/schema-id.js";
 
 const ROOT = join(import.meta.dir, "..", "..");
 
-/**
- * The schema's stable identity: the raw copy of this file at the moving
- * v<MAJOR> tag. One raw-URL template serves every ref - the canonical
- * moving major, exact release tags, the legacy main copy - matching how the
- * action itself is pinned. The major comes from
- * .release-please-manifest.json, the version single source release-please
- * bumps on every release (package.json deliberately carries no version), so
- * a major release moves the $id automatically on the next schema build.
- */
-const manifestVersion = (
-  JSON.parse(readFileSync(join(ROOT, ".release-please-manifest.json"), "utf8")) as Record<
-    string,
-    string
-  >
-)["."];
-const major = manifestVersion?.match(/^(\d+)\./)?.[1];
-if (major === undefined) {
-  throw new Error(
-    `gen-settings-schema: cannot derive the major version from .release-please-manifest.json ("." is ${JSON.stringify(manifestVersion)})`,
-  );
-}
-const SCHEMA_ID = `https://raw.githubusercontent.com/Vivswan/github-settings-as-code/v${major}/lib/settings.schema.json`;
-
-interface ZodDefView {
-  type?: string;
-  catchall?: unknown;
-}
-
 const generated = z.toJSONSchema(SettingsFile, {
   target: "draft-7",
+  io: "input",
   override(ctx) {
-    const def = (ctx.zodSchema as unknown as { _zod: { def: ZodDefView } })._zod.def;
+    const node = ctx.zodSchema instanceof z.ZodType ? schemaNode(ctx.zodSchema) : null;
     const json = ctx.jsonSchema as Record<string, unknown>;
-    // Open every plain (strip) object: zod emits additionalProperties: false
-    // for them, but the runtime passes unknown keys through to GitHub, and
-    // the published schema must not reject what the runtime accepts. Strict
-    // objects carry a catchall (z.never) and keep their false.
-    if (def.type === "object" && def.catchall === undefined) {
+    // An open() mapping passes unknown keys through to GitHub and says nothing about them, so its published form says
+    // nothing either. Strict objects keep their false, and a z.looseObject keeps the {} its catchall emits.
+    if (node?.kind === "object" && node.openness === "declared") {
       delete json.additionalProperties;
     }
-    // z.record's propertyNames: {type: "string"} is a no-op in JSON (keys
-    // are always strings); dropped for a quieter document.
-    if (def.type === "record" && JSON.stringify(json.propertyNames) === '{"type":"string"}') {
+    // The published schema carries no format keyword, so this covers ajv-formats grammars the runtime does not share
+    // ("uri", "date-time") and names JSON Schema never defined, such as the format: "includes" zod 4.6.0 (#6554) emits
+    // for .includes() since it copies every string_format check's name; zod's pattern beside it stays as the grammar.
+    if ("format" in json) {
+      delete json.format;
+    }
+    // z.record's propertyNames: {type: "string"} is a no-op in JSON (keys are always strings).
+    if (node?.kind === "record" && JSON.stringify(json.propertyNames) === '{"type":"string"}') {
       delete json.propertyNames;
     }
-    // z.int()'s implicit safe-integer bounds are a JS implementation detail,
-    // not part of the documented file format; a deliberate .min()/.max()
-    // carries different values and stays.
+    // z.int()'s implicit safe-integer bounds are a JS implementation detail, not part of the documented file
+    // format; a deliberate .min()/.max() carries different values and stays.
     if (json.type === "integer") {
       if (json.minimum === Number.MIN_SAFE_INTEGER) {
         delete json.minimum;
@@ -78,12 +59,12 @@ const generated = z.toJSONSchema(SettingsFile, {
       }
     }
   },
-}) as Record<string, unknown> & { definitions?: Record<string, unknown> };
+}) as Record<string, unknown> & { definitions?: Record<string, JsonSchemaNode> };
 
-// The wrapper definition names carry "<" and ">"; percent-encode them inside
-// $ref pointers so the refs stay valid URI references for strict consumers
-// (ajv resolves both spellings; the previous generator emitted the encoded
-// form).
+attachDescriptions(generated.definitions ?? {}, SCHEMA_DESCRIPTIONS);
+
+// The wrapper definition names carry "<" and ">"; percent-encoded inside $ref pointers, the refs stay valid URI
+// references for strict consumers (ajv resolves both spellings).
 function encodeRefs(node: unknown): void {
   if (Array.isArray(node)) {
     for (const item of node) {
@@ -104,35 +85,24 @@ function encodeRefs(node: unknown): void {
 }
 encodeRefs(generated);
 
-// Hoist the root into definitions.SettingsFile behind a top-level $ref. Two
-// loud guards on the assumption behind it: zod currently inlines the id'd
-// root instead of emitting it as a $ref plus definition. If a zod version
-// changes that, the hoist would produce a self-referential definition (and
-// the spread would overwrite a zod-emitted one) - fail instead.
-const { $schema, definitions, ...rootBody } = generated;
-if ("$ref" in rootBody) {
-  throw new Error(
-    "gen-settings-schema: zod emitted the root as a $ref; the SettingsFile hoist would self-reference - update the hoist",
-  );
-}
-if (definitions?.SettingsFile !== undefined) {
-  throw new Error(
-    "gen-settings-schema: zod emitted its own SettingsFile definition; the hoist would overwrite it - update the hoist",
-  );
-}
-const allDefinitions: Record<string, unknown> = { ...definitions, SettingsFile: rootBody };
+// No layout assumption is guarded here: a future zod's shape change or a broken emission fails the published-schema tests (ajv compile plus fixture round-trips), which load the file this script writes.
+const { definitions, ...rest } = generated;
+
+// Sorted so the built file is deterministic.
 const sortedDefinitions = Object.fromEntries(
-  Object.entries(allDefinitions).sort(([a], [b]) => (a < b ? -1 : 1)),
+  Object.entries(definitions ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
 );
 
+// A fresh checkout has no lib/: nothing under it is committed.
+mkdirSync(join(ROOT, "lib"), { recursive: true });
 const schemaPath = join(ROOT, "lib", "settings.schema.json");
 writeFileSync(
   schemaPath,
   JSON.stringify(
     {
+      // $id after the spread: the stamp must win over any $id zod emits.
+      ...rest,
       $id: SCHEMA_ID,
-      $ref: "#/definitions/SettingsFile",
-      $schema,
       definitions: sortedDefinitions,
     },
     null,

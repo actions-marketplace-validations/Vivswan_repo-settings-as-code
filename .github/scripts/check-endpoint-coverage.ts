@@ -1,47 +1,40 @@
 /**
- * Endpoint-coverage tripwire for the nightly e2e run. Every "section.role" key
- * in allEndpoints() AND allGraphqlOps() must be exercised at least once by the
- * curated corpus; a cold route means the harness has a blind spot, an endpoint
- * the action can call that no scenario reaches, so a regression there would
- * ship unnoticed.
+ * Endpoint-coverage tripwire: every "section.role" key in allEndpoints() AND allGraphqlOps() must be reached by the
+ * curated corpus at least once. A cold route is a blind spot, an endpoint the action can call that no scenario
+ * reaches, so a regression there would ship unnoticed.
  *
- * This runs the full corpus through runScenario and reads each report's request
- * log (ScenarioReport.requests, the snapshot the runner takes before teardown),
- * attributing every logged request to a registered route via matchesTemplate
- * (the same matcher the mock routes with) - or, for GraphQL, via the
- * operationName the mock dispatched. It then fails naming any route no
- * request reached.
- *
- * Usage: `bun .github/scripts/check-endpoint-coverage.ts`. Exit 0 when every
- * route was hit; exit 1 naming the cold routes otherwise.
+ * `bun .github/scripts/check-endpoint-coverage.ts` fails on any cold route, naming it.
  */
 
+import { err, ok, type Result } from "neverthrow";
 import {
   endpointMethod,
   endpointPath,
   matchesTemplate,
+  type Route as RegistryRoute,
 } from "../../src/sections/contract/endpoints.js";
 import { allEndpoints, allGraphqlOps } from "../../src/sections/registry.js";
 import type { LoggedRequest } from "../../test/e2e/mock/contract.js";
-import { runScenario } from "../../test/e2e/runner.js";
-import { loadScenarios, scenarioRoots } from "../../test/e2e/schema.js";
+import { runScenario } from "../../test/e2e/runner/runner.js";
+import { loadScenarios, scenarioRoots } from "../../test/e2e/scenario.js";
+import { runMain } from "./lib/entry.js";
 
-/**
- * One registered route, discriminated by how a hit is attributed: a REST
- * route matches by method + path template, a GraphQL operation by the
- * operationName the mock logged for the request.
- */
 type Route =
   | { kind: "rest"; key: string; method: string; path: string }
   | { kind: "graphql"; key: string; opName: string };
 
-/**
- * The registered routes - every REST endpoint plus every GraphQL operation -
- * so a cold GraphQL op fails the sweep exactly like a cold REST route.
- */
-export function registeredRoutes(): Route[] {
-  return [
-    ...Object.entries(allEndpoints()).map(
+/** The registry slice the gate reads, keyed "section.role"; a test supplies a fixture of the same shape. */
+export interface RouteRegistry {
+  readonly endpoints: Readonly<Record<string, { readonly route: RegistryRoute }>>;
+  readonly graphqlOps: Readonly<Record<string, { readonly name: string }>>;
+}
+
+/** An empty registry is refused: "0/0 routes hit" would otherwise pass the gate with nothing checked. */
+export function registeredRoutes(
+  registry: RouteRegistry = { endpoints: allEndpoints(), graphqlOps: allGraphqlOps() },
+): Result<Route[], string> {
+  const routes: Route[] = [
+    ...Object.entries(registry.endpoints).map(
       ([key, endpoint]): Route => ({
         kind: "rest",
         key,
@@ -49,13 +42,18 @@ export function registeredRoutes(): Route[] {
         path: endpointPath(endpoint.route),
       }),
     ),
-    ...Object.entries(allGraphqlOps()).map(
+    ...Object.entries(registry.graphqlOps).map(
       ([key, op]): Route => ({ kind: "graphql", key, opName: op.name }),
     ),
   ];
+  if (routes.length === 0) {
+    return err(
+      "no routes registered: allEndpoints() and allGraphqlOps() returned nothing, so the coverage gate would pass vacuously; fix the registry (src/sections/registry.ts) or the import in .github/scripts/check-endpoint-coverage.ts",
+    );
+  }
+  return ok(routes);
 }
 
-/** Record every route each request hit into `hit` (mutated in place). */
 export function recordHits(
   requests: readonly LoggedRequest[],
   routes: Route[],
@@ -77,7 +75,6 @@ export function recordHits(
   }
 }
 
-/** The registered route keys no request reached, sorted. */
 export function coldRoutes(hit: ReadonlySet<string>, routes: Route[]): string[] {
   return routes
     .filter((route) => !hit.has(route.key))
@@ -86,7 +83,12 @@ export function coldRoutes(hit: ReadonlySet<string>, routes: Route[]): string[] 
 }
 
 async function main(): Promise<number> {
-  const routes = registeredRoutes();
+  const registered = registeredRoutes();
+  if (registered.isErr()) {
+    console.error(`coverage: ${registered.error}`);
+    return 1;
+  }
+  const routes = registered.value;
   const hit = new Set<string>();
 
   const roots = scenarioRoots();
@@ -96,13 +98,9 @@ async function main(): Promise<number> {
     return 1;
   }
   for (const scenario of scenarios) {
-    // A scenario's own pass/fail is the corpus job's concern; here we only
-    // aggregate which routes it reached, so a throw does not stop the sweep. A
-    // fault-injection scenario can drop the connection mid-run and make
-    // runScenario throw; runScenario snapshots its request log into the report
-    // and only returns on success, so a throw yields no report and its routes
-    // go unattributed. That could turn a real hit into a false cold route, so
-    // NAME the scenario loudly rather than swallow the throw.
+    // A scenario's own pass/fail is the corpus job's concern; here only its reached routes matter. runScenario
+    // returns a report (with the request log) even for a failing scenario, so a THROW is the one path that loses the
+    // routes it did reach and can turn a real hit into a cold route: name the scenario loudly, never swallow it.
     try {
       const report = await runScenario(scenario);
       recordHits(report.requests, routes, hit);
@@ -126,5 +124,5 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  process.exit(await main());
+  await runMain("check-endpoint-coverage", main);
 }

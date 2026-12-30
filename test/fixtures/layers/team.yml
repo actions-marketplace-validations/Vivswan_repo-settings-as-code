@@ -1,0 +1,11 @@
+repository:
+  has_issues: true
+labels:
+  - name: bug
+    _remove: true
+  - name: team
+    color: "00ff00"
+rulesets:
+  - name: main
+    rules:
+      - type: non_fast_forward

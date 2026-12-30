@@ -1,52 +1,47 @@
-/**
- * The shapes of one upstream gap: a GitHub feature at least one upstream
- * artifact lags behind. Each gap lives in its own sibling file, constructed
- * by one of the two lifecycle constructors below; the generated index.ts
- * aggregates them (regenerate with `bun .github/scripts/gen-gaps-index.ts`).
- */
+/** Each gap lives in its own sibling file; the generated src/generated/upstream-gaps.ts aggregates them (bun run build:gaps-index). */
 
 import type { Endpoints } from "@octokit/types";
 
 /**
- * A feature whose routes the pinned @octokit/types release does not carry
- * yet (its release cadence trails the API), in octokit's
- * "METHOD /path/{param}" spelling. The gap file carries a MustBeNever
- * tripwire that fails typecheck the moment octokit ships a route; the
- * graduate script then deletes the file (documentedInSpec: true) or rewrites
- * it to a spec-only gap (documentedInSpec: false).
+ * Routes the pinned @octokit/types does not carry yet. The gap file carries an OctokitLacks tripwire that
+ * fails typecheck when octokit ships a route; the graduate script then deletes the file
+ * (documentedInSpec: true) or rewrites it spec-only (documentedInSpec: false). `documentedInSpec` is false
+ * only for features GitHub's OpenAPI descriptor ALSO lags; those are excluded from the descriptor slice the
+ * e2e validator loads and exempted from its unknown-route check via UNDOCUMENTED_ROUTES.
  */
 export interface OctokitGap<R extends string = string> {
   readonly kind: "octokit";
   readonly routes: readonly [R, ...R[]];
-  /**
-   * Whether GitHub's api.github.com OpenAPI descriptor documents the routes.
-   * False only for features the descriptor ALSO lags; those are excluded
-   * from the trimmed spec and exempted from the e2e unknown-route check via
-   * UNDOCUMENTED_ROUTES.
-   */
   readonly documentedInSpec: boolean;
 }
 
 /**
- * A feature @octokit/types HAS typed but the pinned OpenAPI descriptor still
- * lacks: no tripwire (the routes are keyof Endpoints already, so nothing is
- * supplemental), only the UNDOCUMENTED_ROUTES exemption. Graduates by hand:
- * once a newer descriptor documents the routes, bump UPSTREAM_REF in
- * trim-openapi.ts, delete the file, and regenerate the index and the
- * trimmed spec.
+ * Routes octokit HAS typed but the pinned @octokit/openapi descriptor lacks: no tripwire, only the
+ * UNDOCUMENTED_ROUTES exemption. Graduates by hand once a Dependabot bump documents the route (the e2e
+ * validator's load fails naming it): delete the file and regenerate the index.
  */
 export interface SpecOnlyGap<R extends string = string> {
   readonly kind: "spec-only";
   readonly routes: readonly [R, ...R[]];
 }
 
-export type UpstreamGap<R extends string = string> = OctokitGap<R> | SpecOnlyGap<R>;
-
 /**
- * OctokitGap constructor whose `const` type parameter preserves the routes
- * tuple's literal types, so index.ts can derive SupplementalRoute as a
- * literal union instead of widening to string.
+ * SDL GitHub's GraphQL API serves but the pinned @octokit/graphql-schema release lacks (new types, `extend type`,
+ * `extend input`). No tripwire type can see a schema: the lockstep test extends the package's schema with each
+ * gap's SDL, and graphql-js refuses the extension once the package ships a declared type or field. Graduates by
+ * hand: delete the file and regenerate the index.
  */
+export interface GraphqlSchemaGap {
+  readonly kind: "graphql-schema";
+  readonly sdl: string;
+}
+
+export type UpstreamGap<R extends string = string> =
+  | OctokitGap<R>
+  | SpecOnlyGap<R>
+  | GraphqlSchemaGap;
+
+/** `const G` preserves the routes tuple's literals, so the generated index derives SupplementalRoute as a literal union. */
 export function defineGap<const G extends Omit<OctokitGap, "kind">>(
   gap: G,
 ): G & { readonly kind: "octokit" } {
@@ -54,10 +49,20 @@ export function defineGap<const G extends Omit<OctokitGap, "kind">>(
 }
 
 /**
- * SpecOnlyGap constructor; literal-preserving like defineGap. Its routes are
- * constrained to keyof Endpoints - the lifecycle's invariant that octokit
- * already ships them - so a typo or a not-actually-shipped route fails right
- * here instead of surfacing as a missing SupplementalRoute downstream.
+ * The tripwire a defineGap file declares over its own GAP: `type _X = OctokitLacks<typeof GAP>`. The constraint
+ * admits only routes the pinned @octokit/types lacks, so once octokit ships one, TS2344 fires inside that gap
+ * file: the one diagnostic the graduate script acts on.
+ *
+ * A gap file imports nothing but this file, so no layer edge in architecture.yml hangs on which gap files
+ * exist, and a graduation cannot leave one stale.
+ */
+export type OctokitLacks<
+  G extends { readonly routes: readonly Exclude<G["routes"][number], keyof Endpoints>[] },
+> = G;
+
+/**
+ * Routes are constrained to keyof Endpoints (octokit already ships them), so a typo or a not-yet-shipped
+ * route fails here instead of as a missing SupplementalRoute downstream.
  */
 export function defineSpecOnlyGap<const G extends Omit<SpecOnlyGap<keyof Endpoints>, "kind">>(
   gap: G,
@@ -65,18 +70,36 @@ export function defineSpecOnlyGap<const G extends Omit<SpecOnlyGap<keyof Endpoin
   return { ...gap, kind: "spec-only" };
 }
 
+export function defineGraphqlSchemaGap<const G extends Omit<GraphqlSchemaGap, "kind">>(
+  gap: G,
+): G & { readonly kind: "graphql-schema" } {
+  return { ...gap, kind: "graphql-schema" };
+}
+
+/** The gaps keyed by file base name ("lfs" for lfs.ts), as the generated index spells them. */
+export type GapsByFile<R extends string = string> = Readonly<Record<string, UpstreamGap<R>>>;
+
 /**
- * The routes GitHub's OpenAPI descriptor does not document: every spec-only
- * gap's, plus those of octokit gaps marked documentedInSpec: false. Generic
- * over the caller's route union so the result keeps its literal typing
- * WITHOUT a cast - and total on an empty gaps list, where an inline flatMap
- * over the literal tuple would stop compiling (its callbacks would receive
- * `never`).
+ * Generic over the caller's route union so the result keeps its literal typing WITHOUT a cast, and total
+ * on an empty gaps record, where an inline flatMap over the literal values would stop compiling.
  */
-export function undocumentedRoutes<R extends string>(
-  gaps: readonly UpstreamGap<R>[],
-): readonly R[] {
-  return gaps
-    .filter((gap) => gap.kind === "spec-only" || !gap.documentedInSpec)
-    .flatMap((gap) => gap.routes);
+export function undocumentedRoutes<R extends string>(gaps: GapsByFile<R>): readonly R[] {
+  return Object.values(gaps).flatMap((gap) => {
+    if (gap.kind === "graphql-schema") {
+      return [];
+    }
+    return gap.kind === "spec-only" || !gap.documentedInSpec ? gap.routes : [];
+  });
+}
+
+/** A graphql-schema gap's SDL with the file that carries it, so a refused extension names the file to retire. */
+export interface UnshippedGraphqlSdl {
+  readonly file: string;
+  readonly sdl: string;
+}
+
+export function unshippedGraphqlSdl(gaps: GapsByFile): readonly UnshippedGraphqlSdl[] {
+  return Object.entries(gaps).flatMap(([base, gap]) =>
+    gap.kind === "graphql-schema" ? [{ file: `src/upstream-gaps/${base}.ts`, sdl: gap.sdl }] : [],
+  );
 }

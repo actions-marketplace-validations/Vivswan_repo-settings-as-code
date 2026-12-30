@@ -1,0 +1,381 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import {
+  FILES,
+  renderActionInputs,
+  renderActionOutputs,
+  renderCheckModeGatedReads,
+  renderGatedReads,
+  renderGrantSentence,
+  renderPolicyCountSentence,
+  renderPolicyDefaultsTable,
+} from "../../.github/scripts/gen-action-docs.js";
+import {
+  type GeneratedRegion,
+  markerSyntaxFor,
+} from "../../.github/scripts/lib/generated-regions.js";
+import { regenerateFile } from "../../.github/scripts/lib/region-driver.js";
+import { OUTPUT_DECLS } from "../../src/action/io.js";
+import { INPUT_DECLS } from "../../src/flows/inputs.js";
+import type { SectionMeta } from "../../src/sections/contract/module.js";
+import { sectionModule } from "../../src/sections/registry.js";
+import { ROOT } from "../root.js";
+import { relocatedRegion } from "./relocated-region.js";
+
+describe("action.yml renderers", () => {
+  test("inputs fold long descriptions, quote every default, and parse back verbatim", () => {
+    const decls = {
+      "settings-file": {
+        description:
+          "Path to the settings YAML file. Single-repo mode only; multi-repo targets read repos-dir files or each repository's own .github/settings.yml, so overriding it fails the run.",
+        default: ".github/settings.yml",
+      },
+      "api-version": { description: "X-GitHub-Api-Version header: a date.", default: "2022-11-28" },
+      repos: { description: 'Targets, or "*" to discover.', default: "" },
+    };
+    const text = renderActionInputs(decls);
+    expect(text).toBe(
+      [
+        "  settings-file:",
+        "    description: >-",
+        "      Path to the settings YAML file. Single-repo mode only; multi-repo",
+        "      targets read repos-dir files or each repository's own",
+        "      .github/settings.yml, so overriding it fails the run.",
+        "    required: false",
+        '    default: ".github/settings.yml"',
+        "  api-version:",
+        "    description: >-",
+        "      X-GitHub-Api-Version header: a date.",
+        "    required: false",
+        '    default: "2022-11-28"',
+        "  repos:",
+        "    description: >-",
+        '      Targets, or "*" to discover.',
+        "    required: false",
+        '    default: ""',
+      ].join("\n"),
+    );
+    expect(parseYaml(`inputs:\n${text}\n`).inputs).toEqual(
+      Object.fromEntries(
+        Object.entries(decls).map(([name, decl]) => [name, { ...decl, required: false }]),
+      ),
+    );
+  });
+
+  test("a name a YAML 1.1 parser would re-type is quoted, and only then", () => {
+    // The 1.1 schema is the generator's choice; the library's default 1.2 schema would leave every word but null,
+    // true, and false bare.
+    const words = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"];
+    const decls = {
+      ...Object.fromEntries(
+        words.map((word) => [word, { description: `A ${word} input.`, default: "x" }]),
+      ),
+      Mixed_Case: { description: "Not a plain lowercase name.", default: "" },
+      plain: { description: "A plain name.", default: "" },
+    };
+    const text = renderActionInputs(decls);
+    // The key lines are the only ones at exactly two-space indent.
+    expect(text.split("\n").filter((line) => /^ {2}\S/.test(line))).toEqual([
+      ...words.map((word) => `  "${word}":`),
+      '  "Mixed_Case":',
+      "  plain:",
+    ]);
+    expect(Object.keys(parseYaml(`inputs:\n${text}\n`).inputs)).toEqual(Object.keys(decls));
+    expect(renderActionOutputs({ y: { description: "Short." } })).toBe(
+      '  "y":\n    description: >-\n      Short.',
+    );
+    // An empty declaration set renders an empty body, not the `{}` the library writes for an empty mapping.
+    expect(renderActionInputs({})).toBe("");
+    expect(renderActionOutputs({})).toBe("");
+  });
+
+  test.each([
+    ["a double space", "Two  spaces."],
+    ["a trailing space", "Padded. "],
+    ["quotes, a colon, and a hash", 'Targets, or "*" to discover: owner/name #1.'],
+    ["a word longer than the line", "A".repeat(200)],
+    ["one column over the line budget", `${"a".repeat(30)} ${"b".repeat(42)}`],
+  ])("a description with %s folds back verbatim", (_label, description) => {
+    const text = renderActionInputs({ x: { description, default: "" } });
+    expect(parseYaml(`inputs:\n${text}\n`).inputs.x.description).toBe(description);
+  });
+});
+
+describe("undeclared-policy renderers", () => {
+  const sections = [
+    { key: "rulesets", undeclaredDefault: "keep" },
+    { key: "labels", undeclaredDefault: "delete" },
+    { key: "autolinks", undeclaredDefault: "delete" },
+  ] as const;
+
+  test("the count sentence counts in words and lists delete-by-default sections first", () => {
+    expect(renderPolicyCountSentence(sections)).toBe(
+      "Three sections list the live resources sitting next to the declared ones: `labels`, `autolinks`, and `rulesets`.",
+    );
+    expect(renderPolicyCountSentence(sections.slice(0, 2))).toBe(
+      "Two sections list the live resources sitting next to the declared ones: `labels` and `rulesets`.",
+    );
+  });
+
+  test("the Defaults table states each default with its caveat and names the opposite policy", () => {
+    expect(
+      renderPolicyDefaultsTable(sections, {
+        rulesets: { override: "make the file the complete ruleset inventory" },
+        labels: { caveat: "Probot parity", override: "manage a core set" },
+        autolinks: { override: "declare some references" },
+      }),
+    ).toBe(
+      [
+        "| Section | Default | The override buys you |",
+        "|---|---|---|",
+        "| `labels` | delete (Probot parity) | `keep`: manage a core set |",
+        "| `autolinks` | delete | `keep`: declare some references |",
+        "| `rulesets` | keep | `delete`: make the file the complete ruleset inventory |",
+      ].join("\n"),
+    );
+    expect(() => renderPolicyDefaultsTable(sections, {})).toThrow(
+      /no Defaults-per-section prose for the "labels" section/,
+    );
+    expect(() =>
+      renderPolicyDefaultsTable(sections.slice(1, 2), {
+        labels: { override: "manage a core set | or two" },
+      }),
+    ).toThrow('row 1 of the table cell 3 is blank or contains "|" or a line break');
+    // The renderer refuses a blank caveat or override at its own boundary, whatever the type said about the value,
+    // since a narrowing can hide a property.
+    const labels = sections.slice(1, 2);
+    const empty = 'the "labels" Defaults row has a blank caveat or override';
+    expect(() =>
+      renderPolicyDefaultsTable(labels, { labels: { caveat: "", override: "x" } }),
+    ).toThrow(empty);
+    expect(() => renderPolicyDefaultsTable(labels, { labels: { override: "" } })).toThrow(empty);
+    const hidden: { readonly labels: { readonly caveat: readonly []; readonly override: "x" } } = {
+      labels: { caveat: [], override: "x" },
+    };
+    const narrowed: { readonly labels: { readonly override: "x" } } = hidden;
+    expect(() => renderPolicyDefaultsTable(labels, narrowed)).toThrow(empty);
+    // One row per section: a section listed twice would state its default twice.
+    expect(() =>
+      renderPolicyDefaultsTable([...labels, ...labels], { labels: { override: "x" } }),
+    ).toThrow("row 2 of the table repeats the `labels` row");
+    // A key outside the settings-key alphabet is no registry key, so its row is refused, not written.
+    expect(() =>
+      renderPolicyDefaultsTable([{ key: "Labels", undeclaredDefault: "delete" }], {
+        Labels: { override: "x" },
+      }),
+    ).toThrow("row 1 of the table does not open with a section key in a code span");
+  });
+});
+
+describe("permissions renderers", () => {
+  test("the grant sentence names each primary grant once, a read-only override at read, and the org grant", () => {
+    const sections = ["labels", "branches", "teams", "actions"].map((key) =>
+      sectionModule(key as "labels" | "branches" | "teams" | "actions"),
+    );
+    expect(renderGrantSentence(sections)).toBe(
+      "To manage everything in one PAT, grant Issues, Administration, and Actions at write, plus Contents at read and (for org repos) the Members organization permission at read.",
+    );
+    expect(renderGrantSentence([sectionModule("labels")])).toBe(
+      "To manage everything in one PAT, grant Issues at write.",
+    );
+  });
+
+  test("an endpoint restating the section's alternatives in another order adds no grant", () => {
+    const section = sectionModule("code_scanning_default_setup");
+    expect(section.permission.repo).toEqual(["administration", "code_scanning_alerts"]);
+    const reordered: SectionMeta = {
+      ...section,
+      endpoints: {
+        setup: {
+          route: "GET /repos/{owner}/{repo}/code-scanning/default-setup",
+          statuses: { 200: "the setup" },
+          permission: { repo: ["code_scanning_alerts", "administration"] },
+        },
+      },
+    };
+    expect(renderGrantSentence([reordered])).toBe(
+      "To manage everything in one PAT, grant Administration at write.",
+    );
+  });
+
+  test("an endpoint override carrying an organization grant is asked for too", () => {
+    const orgOverride: SectionMeta = {
+      ...sectionModule("labels"),
+      endpoints: {
+        teams: {
+          route: "GET /repos/{owner}/{repo}/teams",
+          statuses: { 200: "the teams" },
+          permission: { repo: ["administration"], org: "members" },
+        },
+      },
+    };
+    expect(renderGrantSentence([orgOverride])).toBe(
+      "To manage everything in one PAT, grant Issues at write, plus Administration at read and (for org repos) the Members organization permission at read.",
+    );
+  });
+
+  test("the gated-reads list names a fully write-gated section by its reads' permission", () => {
+    expect(renderGatedReads([sectionModule("labels"), sectionModule("codespaces_secrets")])).toBe(
+      "- GitHub gates even the Codespaces secrets reads at write, so `codespaces_secrets` needs its write grant in check mode too.",
+    );
+    expect(renderGatedReads([sectionModule("labels")])).toBe("");
+    // The bullet names the gated reads' own permission, not the section's.
+    const gatedOverride: SectionMeta = {
+      ...sectionModule("labels"),
+      endpoints: {
+        list: {
+          route: "GET /repos/{owner}/{repo}/actions/variables",
+          statuses: { 200: "the variables" },
+          permission: { repo: ["actions"] },
+          accessGrade: "write",
+        },
+      },
+    };
+    expect(renderGatedReads([gatedOverride])).toBe(
+      "- GitHub gates even the Actions reads at write, so `labels` needs the Actions write grant in check mode too.",
+    );
+  });
+
+  test("a section with only some reads write-gated names those reads by route", () => {
+    // GitHub gates per endpoint (the interaction-limits cap GETs are Administration-write beside an Administration-read base GET), so the bullet
+    // names the gated routes.
+    const mixed: SectionMeta = {
+      ...sectionModule("labels"),
+      permission: { repo: ["administration"] },
+      endpoints: {
+        get: { route: "GET /repos/{owner}/{repo}/interaction-limits", statuses: { 200: "x" } },
+        capGet: {
+          route: "GET /repos/{owner}/{repo}/interaction-limits/pulls/creation-cap",
+          statuses: { 200: "x" },
+          accessGrade: "write",
+        },
+        bypassList: {
+          route: "GET /repos/{owner}/{repo}/interaction-limits/pulls/bypass-list",
+          statuses: { 200: "x" },
+          accessGrade: "write",
+        },
+      },
+    };
+    expect(renderGatedReads([mixed])).toBe(
+      "- GitHub gates the `GET /repos/{owner}/{repo}/interaction-limits/pulls/creation-cap` " +
+        "and `GET /repos/{owner}/{repo}/interaction-limits/pulls/bypass-list` reads at write, so " +
+        "`labels` needs its Administration write grant in check mode to verify what they return.",
+    );
+  });
+
+  test("the check-mode caveat leads into the gated reads, or says a read-only PAT suffices", () => {
+    expect(
+      renderCheckModeGatedReads([sectionModule("labels"), sectionModule("codespaces_secrets")]),
+    ).toBe(
+      [
+        "The read-only rule has exceptions, each a section to drop from the preview or grant at write:",
+        "",
+        "- GitHub gates even the Codespaces secrets reads at write, so `codespaces_secrets` needs its write grant in check mode too.",
+      ].join("\n"),
+    );
+    expect(renderCheckModeGatedReads([sectionModule("labels")])).toBe(
+      "A read-only PAT covers every section in check mode.",
+    );
+  });
+});
+
+/** Where a region's placement says it must sit in `path`, as the refusal words it. */
+function homeOf(placement: GeneratedRegion["placement"], path: string): string {
+  if (placement.kind === "under-key") {
+    return `must sit directly under the "${placement.key}:" mapping in ${path}`;
+  }
+  if (placement.kind === "under-heading") {
+    return `must sit under "${placement.heading}" in ${path}`;
+  }
+  return `must close ${path}`;
+}
+
+describe("generated files", () => {
+  test.each(
+    Object.entries(FILES).flatMap(([path, file]) =>
+      file.regions.map((region): [name: string, path: string, region: GeneratedRegion] => [
+        region.name,
+        path,
+        region,
+      ]),
+    ),
+  )("refuses to regenerate %s moved away from its home in %s", (name, path, region) => {
+    // Each region pasted after the file's last top-level key (YAML) or last section heading (markdown), both outside its declared home; other
+    // misplacements are pinned in generated-regions.test.ts.
+    const text = readFileSync(join(ROOT, path), "utf8");
+    const { placement } = region;
+    const anchor =
+      placement.kind === "under-key" ? "\nruns:\n" : `\n${text.match(/^## .*$/gm)?.at(-1)}\n`;
+    const home = homeOf(placement, path);
+    expect(() =>
+      regenerateFile(FILES, path, relocatedRegion(text, name, markerSyntaxFor(path), anchor)),
+    ).toThrow(`the ${name} region ${home}`);
+  });
+
+  test("the renderer refuses a list item a reader could not tell from a joiner", () => {
+    // A key's span is an item of the count sentence's prose list, so one holding "and" would read as two.
+    expect(() =>
+      renderPolicyCountSentence([{ key: "labels and more", undeclaredDefault: "delete" }]),
+    ).toThrow(
+      '"`labels and more`" holds a comma or the word "and", which an item of a prose list cannot',
+    );
+  });
+
+  test.each<[label: string, name: string, decl: { description: string; default: string }]>([
+    ["a lone low surrogate in a default", "x", { description: "D.", default: "\udc00" }],
+    ["a description beginning with a hash", "x", { description: "# not a comment", default: "" }],
+    ["a description beginning with a dash", "x", { description: "- not a list item", default: "" }],
+    ["a NUL default", "x", { description: "D.", default: "\u0000" }],
+    ["a __proto__ name", "__proto__", { description: "D.", default: "" }],
+    [
+      "the merge-key spelling as name, description, and default",
+      "<<",
+      { description: "<<", default: "<<" },
+    ],
+  ])("the emitted YAML for %s parses back to the declaration", (_label, name, decl) => {
+    const text = renderActionInputs(Object.fromEntries([[name, decl]]));
+    expect(Object.entries(parseYaml(`inputs:\n${text}\n`).inputs)).toEqual([
+      [name, { ...decl, required: false }],
+    ]);
+  });
+
+  test.each([
+    ["a line feed", "One\nTwo"],
+    ["a carriage return", "One\rTwo"],
+  ])(
+    "the renderer refuses a description broken by %s, naming the declaration",
+    (_label, description) => {
+      expect(() => renderActionInputs({ x: { description, default: "" } })).toThrow(
+        /the inputs declarations: x\.description/,
+      );
+      expect(() => renderActionOutputs({ x: { description } })).toThrow(
+        /the outputs declarations: x\.description/,
+      );
+    },
+  );
+
+  test("action.yml parses back to the input and output declarations", () => {
+    const actionYml = parseYaml(readFileSync(join(ROOT, "action.yml"), "utf8")) as {
+      inputs: unknown;
+      outputs: unknown;
+    };
+    expect(actionYml.inputs).toEqual(
+      Object.fromEntries(
+        Object.entries(INPUT_DECLS).map(([name, decl]) => [
+          name,
+          { description: decl.description, required: false, default: decl.default },
+        ]),
+      ),
+    );
+    expect(actionYml.outputs).toEqual(
+      Object.fromEntries(
+        Object.entries(OUTPUT_DECLS).map(([name, decl]) => [
+          name,
+          { description: decl.description },
+        ]),
+      ),
+    );
+  });
+});

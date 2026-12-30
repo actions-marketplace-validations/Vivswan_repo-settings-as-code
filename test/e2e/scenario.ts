@@ -1,0 +1,601 @@
+/**
+ * The zod Scenario type for the e2e harness: one hermetic run, from settings and inputs through the
+ * token's permission mask and the mock's starting state to the expected outcome.
+ */
+
+import { type Dirent, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { z } from "zod";
+import { LAYERINGS, UNDECLARED_POLICIES } from "../../src/engine/layers.js";
+import { RESERVED_REF_PREFIXES } from "../../src/engine/secret-refs.js";
+import { FILTER_INPUTS } from "../../src/flows/inputs.js";
+import { MARKER_LABEL, MARKER_LABEL_CONFIG } from "../../src/report/issue-report.js";
+import { SECTION_KEYS } from "../../src/schema.js";
+import type { PatResource } from "../../src/sections/contract/permissions.js";
+import type { MustBeNever } from "../../src/types.js";
+import { ROOT } from "../root.js";
+import { LAYER_FILE_PREFIX, RUNNER_ROOT_FILES } from "./constants.js";
+import type { LiveState } from "./mock/state.js";
+import { LIVE_STATE_KEYS } from "./mock/state.js";
+
+/** Every fine-grained PAT resource plus the organization "members" grant, which teams need and is not a PatResource. */
+export const MASK_KEYS = [
+  "administration",
+  "issues",
+  "environments",
+  "actions",
+  "pages",
+  "code_scanning_alerts",
+  "contents",
+  "variables",
+  "webhooks",
+  "secrets",
+  "dependabot_secrets",
+  "codespaces_secrets",
+  "custom_properties",
+  "secret_scanning_alerts",
+  "agent_secrets",
+  "agent_variables",
+  "checks",
+  "org_members",
+] as const satisfies readonly (PatResource | "org_members")[];
+
+type _MaskCoversEveryResource = MustBeNever<Exclude<PatResource, (typeof MASK_KEYS)[number]>>;
+
+const MaskKeySchema = z.enum(MASK_KEYS);
+
+const MaskGradeSchema = z.enum(["none", "read", "write"]);
+
+const DenialStyleSchema = z.union([z.literal("fine_grained"), z.literal(403), z.literal(404)]);
+
+const OwnerKindSchema = z.enum(["org", "user"]);
+
+const RESERVED_ROOT_NAMES: readonly string[] = Object.values(RUNNER_ROOT_FILES);
+
+function reservedRootName(segment: string): boolean {
+  return RESERVED_ROOT_NAMES.includes(segment) || segment.startsWith(LAYER_FILE_PREFIX);
+}
+
+/** A plain path below the child's working directory, spelled as the child resolves it (trimmed), and off the runner's own root files, which the dir form's walk would otherwise collect as snapshots or the run would overwrite. */
+const SnapshotDestinationSchema = z
+  .string()
+  .refine(
+    (path) =>
+      path === path.trim() &&
+      path.split("/").every((segment) => !["", ".", ".."].includes(segment)),
+    {
+      message:
+        'a snapshot destination is a relative path below the working directory: no surrounding whitespace and no empty, ".", or ".." segment',
+    },
+  )
+  .refine((path) => !reservedRootName(path.split("/")[0] ?? ""), {
+    message: `a snapshot destination may not start with a file the runner keeps at the working directory's root (${RESERVED_ROOT_NAMES.join(", ")}, ${LAYER_FILE_PREFIX}*)`,
+  });
+
+/** The action inputs a scenario can set; the list inputs stay comma-separated strings, the action's own wire format. */
+const InputsSchema = z
+  .object({
+    mode: z.enum(["apply", "check", "render", "snapshot"]).optional(),
+    /** The mode: render run default for the list sections (INPUT_LAYERING). */
+    layering: z.enum(LAYERINGS).optional(),
+    /** The run-wide fallback undeclared policy (INPUT_UNDECLARED): apply, check, and render. */
+    undeclared: z.enum(UNDECLARED_POLICIES).optional(),
+    /**
+     * mode: snapshot only, exactly one of the two: where the child writes,
+     * relative to the scenario's temp dir (its working directory), forwarded
+     * verbatim as INPUT_SNAPSHOT-FILE / INPUT_SNAPSHOT-DIR.
+     */
+    snapshot_file: SnapshotDestinationSchema.optional(),
+    snapshot_dir: SnapshotDestinationSchema.optional(),
+    on_missing_permission: z.enum(["fail", "warn"]).optional(),
+    required_sections: z.string().optional(),
+    sections: z.string().optional(),
+    private_repos: z.enum(["redact", "show"]).optional(),
+    private_report: z.enum(["none", "issue", "issue-on-failure", "artifact"]).optional(),
+    /**
+     * The age recipient the `artifact` channel encrypts the report to. A config-rejection scenario
+     * sets a malformed value on purpose; a delivery scenario sets ARTIFACT_TEST_RECIPIENT (generators/settings.ts).
+     */
+    report_public_key: z.string().optional(),
+  })
+  .strict();
+
+/** A settings file body: any YAML mapping (validated for real by the action). */
+const SettingsSchema = z.record(z.string(), z.unknown());
+
+/** What the runner asserts after the run; the refines reject a fixpoint proof beside a render or snapshot pin, since neither mode runs the engine's apply path. */
+const ExpectSchema = z
+  .strictObject({
+    /**
+     * A non-empty array lists every ALLOWED code: the fuzz oracle predicts a set of legal exits, since
+     * per-section outcome classes can land on either side of the worst-of fold. Curated scenarios keep the number.
+     */
+    exit_code: z.union([z.number().int(), z.array(z.number().int()).min(1)]),
+    /** The `result` output ("clean", "drift", "applied", "failed", ...). */
+    result: z.string().optional(),
+    /**
+     * The `skipped-sections` output as a set, whatever the comma-joined order. A section skipped under
+     * on-missing-permission: warn must surface here, not only in the summary table.
+     */
+    skipped_sections: z.array(z.string()).optional(),
+    /** Per-section outcome parsed from the step-summary table. */
+    outcomes: z.record(z.string(), z.string()).optional(),
+    /**
+     * Ordered "METHOD /path" prefixes the write log must contain as a subsequence; `{repo}` expands to
+     * the scenario's owner/name. A GraphQL operation is spelled "GRAPHQL <opName>", and a GraphQL READ
+     * never appears in the write log despite its POST. An empty list means the run sent no write at all;
+     * only an absent key asserts nothing.
+     */
+    mutations: z.array(z.string()).optional(),
+    /**
+     * Prefixes of "METHOD /path?query" (or "GRAPHQL <opName>") that must NEVER appear in the request log; a pattern
+     * with a query forbids one lookup on a path that other lookups share. `{repo}` expands as in `mutations`.
+     */
+    never: z.array(z.string()).optional(),
+    summary_contains: z.array(z.string()).optional(),
+    /** Substrings the publicly-readable step summary must NOT contain: a redacted target's slug and private live values. */
+    summary_lacks: z.array(z.string()).optional(),
+    stdout_contains: z.array(z.string()).optional(),
+    /**
+     * Substrings stdout must NOT contain, matched AFTER the runner strips the `::add-mask::` lines
+     * core.setSecret emits: those legitimately carry the raw slug so the real runner can mask it.
+     */
+    stdout_lacks: z.array(z.string()).optional(),
+    /**
+     * Substrings that must appear on NO public surface: the step summary, stdout and stderr (mask
+     * lines stripped), and every output value, through the same checkLeaks primitive the fuzzer
+     * applies. Reserve summary_lacks and stdout_lacks for a string allowed on one surface but not another.
+     */
+    leaks_nowhere: z.array(z.string()).optional(),
+    /**
+     * The private-report issue channel's delivery to one target repo, read off the recorded issue writes for
+     * that slug; the only place the private slug and sentinel may legitimately appear. A created issue must
+     * always carry the marker label; that is asserted without a field.
+     *   body_contains   -> the delivered body: the create, or the PATCH on a reuse run
+     *   body_lacks      -> absent from EVERY accepted body, not only the last; resolved secrets need no entry, the runner sweeps them
+     *   lookup_by_label -> the issues list GET used the labels=<marker> filter
+     *   labels          -> the LAST write that set them; a reattached marker must not clobber human labels
+     *   created_count   -> report issues POSTed for the slug; 0 on the denied or reuse path
+     */
+    issue_report: z
+      .object({
+        slug: z.string(),
+        title: z.string().optional(),
+        body_contains: z.array(z.string()).optional(),
+        body_lacks: z.array(z.string()).optional(),
+        state: z.enum(["open", "closed"]).optional(),
+        created_count: z.number().int().optional(),
+        lookup_by_label: z.boolean().optional(),
+        labels: z.array(z.string()).optional(),
+      })
+      .strict()
+      .optional(),
+    /**
+     * Requests of any method the log must contain, as substrings of "METHOD path": a `page=2` read proves
+     * pagination ran. `{repo}` expands as in `mutations`.
+     */
+    requests_contain: z.array(z.string()).optional(),
+    /**
+     * When true, the mock must have received ZERO requests: the failure under test (a settings_raw
+     * parse failure, read from the local filesystem) fires before any API contact.
+     */
+    zero_requests: z.boolean().optional(),
+    /**
+     * The re-run proof against the SAME mutated mock, one enum so the runner branches once:
+     *   converges         -> rerun in check mode, expecting exit 0 and zero writes
+     *   apply_idempotent  -> rerun APPLY and prove it a fixpoint (assertApplyIdempotent), ending in a
+     *                        converging check, so it subsumes `converges`; apply mode without the issue report channel
+     * The check must also have verified something: it reports `clean`, or every section it skipped is one the
+     * token's mask denied a read of and at least one section reads clean.
+     */
+    fixpoint: z.enum(["converges", "apply_idempotent"]).optional(),
+    /** Multi-repo: the per-target rollup from the `repos-result` output, "owner/name" -> result string. */
+    repos_result: z.record(z.string(), z.string()).optional(),
+    /**
+     * mode: render only: the EXACT document the run must write to rendered-file, compared whole after a
+     * YAML parse. A render never runs the engine, so it cannot combine with a fixpoint re-run proof.
+     */
+    rendered: SettingsSchema.optional(),
+    /**
+     * mode: snapshot, file form only: the EXACT document the run must write to
+     * snapshot_file, compared whole after a YAML parse (so the comment header
+     * is ignored). A dir-form target pins its file under `repos.<slug>.expect.snapshot`.
+     */
+    snapshot: SettingsSchema.optional(),
+    /**
+     * mode: snapshot, either form. When true, the runner re-runs the bundle in
+     * CHECK mode against the SAME seeded state (the allowlist and the denial
+     * policy carried over) once per written document: the file form as the
+     * settings file, the dir form's files each as a one-file repos-dir. Every
+     * check must exit 0 with `result: clean` and zero writes: the round trip.
+     */
+    snapshot_converges: z.boolean().optional(),
+  })
+  .refine((expected) => expected.rendered === undefined || expected.fixpoint === undefined, {
+    message: "rendered pins a mode: render run, which has no fixpoint re-run to prove",
+  })
+  .refine(
+    (expected) =>
+      (expected.snapshot === undefined && expected.snapshot_converges === undefined) ||
+      expected.fixpoint === undefined,
+    {
+      message:
+        "snapshot and snapshot_converges pin a mode: snapshot run, which has no apply-mode fixpoint",
+    },
+  );
+
+/** The mock's starting state, keyed by ./mock/state.ts's LIVE_STATE_KEYS so a typo'd family name fails scenario load instead of being accepted and silently unseeded. */
+const LiveStateSchema = z
+  .partialRecord(z.enum(LIVE_STATE_KEYS), z.unknown())
+  .transform((v) => v as LiveState);
+
+/** Resource -> granted access, for the token and for a multi-repo target's overlay; an unnamed resource is granted "write". */
+const TokenPermissionsSchema = z.partialRecord(MaskKeySchema, MaskGradeSchema);
+
+/** One target repo in a multi-repo scenario; at most one of `settings`/`settings_raw` is set, and neither, or `settings: null`, means NO settings file. */
+const MultiRepoSchema = z
+  .object({
+    /** Absent or null, with no settings_raw either: no settings file, so the defaults document applies, or the target is skipped. */
+    settings: SettingsSchema.nullable().optional(),
+    /** Served verbatim, for a YAML parse failure a serialized object cannot produce. */
+    settings_raw: z.string().optional(),
+    live_state: LiveStateSchema.optional(),
+    permissions: TokenPermissionsSchema.optional(),
+    expect: z
+      .object({
+        /** This repo's own rollup, also assertable via the top-level repos_result map. */
+        result: z.string().optional(),
+        /** mode: snapshot, dir form: the EXACT document written to `<snapshot_dir>/<owner>/<name>.yml`. */
+        snapshot: SettingsSchema.optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine((repo) => !(repo.settings !== undefined && repo.settings_raw !== undefined), {
+    message: "set only one of `settings` or `settings_raw`, not both",
+  });
+
+/** One discovery-pool repo `/user/repos` enumerates; the mock pre-filters visibility only, as GitHub does server-side (mock/core-paths.ts). */
+const DiscoveryRepoSchema = z
+  .object({
+    slug: z.string(),
+    archived: z.boolean().optional(),
+    fork: z.boolean().optional(),
+    visibility: z.string().optional(),
+    topics: z.array(z.string()).optional(),
+  })
+  .strict();
+
+/** A repos: "*" scenario's pool and the discovery-filter inputs the runner forwards as INPUT_* vars, keyed by the real filter input names so a typoed filter fails at load instead of being forwarded and ignored. */
+const DiscoverySchema = z
+  .object({
+    pool: z.array(DiscoveryRepoSchema),
+    inputs: z.partialRecord(z.enum(FILTER_INPUTS), z.string()).default({}),
+  })
+  .strict();
+
+/** `endpoint` is a "section.role" key or a core-route key from CORE_FAULT_KEYS in mock/chaos.ts; the kinds model failures the permission and handler layers cannot. */
+const FaultSchema = z
+  .object({
+    endpoint: z.string(),
+    /**
+     *   rate_limit_403   -> 403 with "rate limit" in the body; the client must read it as throttling, not a denial
+     *   429_then_200     -> the secondary-rate-limit shape; the throttling plugin honors its Retry-After (in GSAC_RETRY_BASE_MS units under the runner)
+     *   server_error     -> 5xx rotating 500/502/503 per firing; times 1 recovers, times >= 3 (1 + MAX_RETRIES) fails
+     *   connection_drop  -> the socket dies before any response, a network failure surfaced after the retries
+     *   echo_422         -> a validation rejection quoting the request body verbatim; a secret-carrying request must surface none of it
+     */
+    kind: z.enum(["rate_limit_403", "429_then_200", "connection_drop", "server_error", "echo_422"]),
+    times: z.union([z.number().int().positive(), z.literal("always")]).optional(),
+  })
+  .strict();
+
+/** Names a scenario's `env` map may not set: the runner builds the child environment from scratch and these are its own controls; the prefixes are the SAME set secret references refuse. */
+const RESERVED_ENV_NAMES = new Set(["PATH", "HOME", "GSAC_RETRY_BASE_MS"]);
+
+function reservedEnvKey(name: string): boolean {
+  return RESERVED_ENV_NAMES.has(name) || RESERVED_REF_PREFIXES.some((p) => name.startsWith(p));
+}
+
+/** Extra child-process variables for `$NAME` secret references (the step-env wiring a workflow's `env:` does); a colliding key is rejected at load, so a scenario cannot smuggle an input or a runner override past the hermetic childEnv build. */
+const EnvSchema = z.record(z.string(), z.string()).superRefine((env, ctx) => {
+  for (const name of Object.keys(env)) {
+    if (reservedEnvKey(name)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `env key "${name}" collides with a harness control (reserved: ${[...RESERVED_ENV_NAMES].join(", ")} and the ${RESERVED_REF_PREFIXES.join("/")} prefixes)`,
+      });
+    }
+  }
+});
+
+/** The refines reject configuration the run would never read (a second settings source, a key of another mode), which would otherwise be silently dead. */
+const ScenarioSchema = z
+  .object({
+    name: z.string(),
+    description: z.string().optional(),
+    settings: SettingsSchema.optional(),
+    /**
+     * The EXACT settings.yml text the single-repo run reads (a multi-repo target's is
+     * `repos.<slug>.settings_raw`), for inputs a serialized object cannot produce: unparseable YAML, or
+     * a non-mapping document. Read from the LOCAL filesystem before any API call, so assert expect.zero_requests too.
+     */
+    settings_raw: z.string().optional(),
+    /**
+     * mode: render only: the documents BELOW `settings`, lowest first; the runner lists them before
+     * settings.yml in INPUT_SETTINGS-FILE, so `settings` is always the top layer.
+     */
+    settings_layers: z.array(SettingsSchema).optional(),
+    inputs: InputsSchema.optional(),
+    /** The step-env half of a `$NAME` secret reference, the way a workflow's `env:` block defines it. */
+    env: EnvSchema.optional(),
+    token_permissions: TokenPermissionsSchema.optional(),
+    /**
+     * How denied resources answer. "fine_grained" mirrors a real fine-grained token; the numeric styles
+     * answer every denial with that status.
+     *   denied read   -> 404 "Not Found"
+     *   denied write  -> 403 "Resource not accessible by personal access token"
+     */
+    denial_style: DenialStyleSchema.default("fine_grained"),
+    live_state: LiveStateSchema.optional(),
+    /** Which account kind the mock owner presents as (teams behave differently). */
+    owner_kind: OwnerKindSchema.default("org"),
+    /**
+     * A GHES-style path prefix (e.g. "/api/v3") the mock bakes into its base URL and requires on every
+     * request, proving the client neither drops nor doubles it.
+     */
+    base_prefix: z.string().optional(),
+    /**
+     * Multi-repo mode: the targets keyed by "owner/name". Setting this (or `discovery`) drives the
+     * action's multi-repo path (INPUT_REPOS) against the admin repo e2e-owner/e2e-repo.
+     */
+    repos: z.record(z.string(), MultiRepoSchema).optional(),
+    discovery: DiscoverySchema.optional(),
+    /** The defaults-file body applied to every target without a settings file (INPUT_DEFAULTS-FILE). */
+    defaults_file: SettingsSchema.optional(),
+    faults: z.array(FaultSchema).optional(),
+    expect: ExpectSchema,
+  })
+  .strict()
+  .refine((s) => !(s.settings !== undefined && s.settings_raw !== undefined), {
+    message: "set only one of `settings` or `settings_raw`, not both",
+  })
+  .refine((s) => s.settings !== undefined || s.settings_raw !== undefined, {
+    message: "one of `settings` or `settings_raw` is required",
+  })
+  .refine((s) => s.settings_raw === undefined || (!s.repos && !s.discovery), {
+    message:
+      "settings_raw is single-repo only; a multi-repo target's raw file is `repos.<slug>.settings_raw`",
+  })
+  .refine((s) => s.settings_layers === undefined || s.inputs?.mode === "render", {
+    message: "settings_layers only applies with inputs.mode: render",
+  })
+  .refine((s) => s.expect.rendered === undefined || s.inputs?.mode === "render", {
+    message: "expect.rendered only applies with inputs.mode: render",
+  })
+  .refine((s) => s.inputs?.mode !== "render" || s.expect.fixpoint === undefined, {
+    message: "a mode: render scenario cannot arm a fixpoint proof",
+  })
+  .refine(
+    (s) =>
+      s.inputs?.mode === "snapshot" ||
+      (s.inputs?.snapshot_file === undefined && s.inputs?.snapshot_dir === undefined),
+    { message: "snapshot_file and snapshot_dir only apply with inputs.mode: snapshot" },
+  )
+  .refine(
+    (s) =>
+      s.inputs?.mode !== "snapshot" ||
+      (s.inputs.snapshot_file === undefined) !== (s.inputs.snapshot_dir === undefined),
+    {
+      message:
+        "a mode: snapshot scenario sets exactly one of inputs.snapshot_file or inputs.snapshot_dir",
+    },
+  )
+  .refine((s) => s.expect.snapshot === undefined || s.inputs?.snapshot_file !== undefined, {
+    message: "expect.snapshot only applies with inputs.snapshot_file",
+  })
+  .refine((s) => s.expect.snapshot_converges === undefined || s.inputs?.mode === "snapshot", {
+    message: "expect.snapshot_converges only applies with inputs.mode: snapshot",
+  })
+  .refine(
+    (s) =>
+      s.inputs?.snapshot_dir !== undefined ||
+      Object.values(s.repos ?? {}).every((repo) => repo.expect?.snapshot === undefined),
+    { message: "repos.<slug>.expect.snapshot only applies with inputs.snapshot_dir" },
+  )
+  .refine((s) => s.inputs?.mode !== "snapshot" || s.expect.fixpoint === undefined, {
+    message: "a mode: snapshot scenario cannot arm a fixpoint proof",
+  });
+
+export type MaskKey = z.infer<typeof MaskKeySchema>;
+export type MaskGrade = z.infer<typeof MaskGradeSchema>;
+
+/** The grade ordering: shared DATA for the mock's permission gate and the oracle, unlike their grading predicates, which stay deliberately independent mirrors. */
+export const GRADE_RANK: Record<MaskGrade, number> = { none: 0, read: 1, write: 2 };
+
+export type PermissionMask = z.infer<typeof TokenPermissionsSchema>;
+export type DenialStyle = z.infer<typeof DenialStyleSchema>;
+export type OwnerKind = z.infer<typeof OwnerKindSchema>;
+export type Expect = z.infer<typeof ExpectSchema>;
+/**
+ * The zod refines prove the `settings`/`settings_raw` exclusivity at the parse boundary; the
+ * `?: never` halves carry it into the type, so a generator setting both fails to compile instead of
+ * silently favoring `settings_raw`.
+ */
+type SettingsSource =
+  | { settings: Record<string, unknown>; settings_raw?: never }
+  | { settings_raw: string; settings?: never };
+type MultiSettingsSource =
+  | { settings?: Record<string, unknown> | null; settings_raw?: never }
+  | { settings_raw: string; settings?: never };
+export type MultiRepo = Omit<z.infer<typeof MultiRepoSchema>, "settings" | "settings_raw"> &
+  MultiSettingsSource;
+export type Scenario = Omit<
+  z.infer<typeof ScenarioSchema>,
+  "settings" | "settings_raw" | "repos" | "expect"
+> &
+  SettingsSource & { repos?: Record<string, MultiRepo>; expect: Expect };
+
+/**
+ * The ONE settings.yml derivation the single-repo runner and the multi-repo contents endpoint share.
+ * A Scenario always carries one of the two sources, so its overload never yields null.
+ */
+export function settingsYamlFor(source: SettingsSource): string;
+export function settingsYamlFor(source: MultiSettingsSource): string | null;
+export function settingsYamlFor(source: {
+  settings?: Record<string, unknown> | null;
+  settings_raw?: string;
+}): string | null {
+  if (source.settings_raw !== undefined) {
+    return source.settings_raw;
+  }
+  if (source.settings === null || source.settings === undefined) {
+    return null;
+  }
+  return stringifyYaml(source.settings);
+}
+
+/**
+ * Scenario .yml files cannot import MARKER_LABEL_CONFIG, so their DECLARED settings and expectations
+ * re-type it; a config change then fails scenario load naming the drifted fixture. live_state is
+ * deliberately out of scope: seeding a DRIFTED marker there is how a scenario would test the report
+ * path repairing a mangled marker, so the pin must not make that inexpressible.
+ */
+export function markerLabelFixtureMismatches(scenario: Scenario): string[] {
+  const roots: Array<[string, unknown]> = [
+    ["settings", scenario.settings],
+    ["defaults_file", scenario.defaults_file],
+    ["expect", scenario.expect],
+    ...(scenario.settings_layers ?? []).map((layer, i): [string, unknown] => [
+      `settings_layers[${i}]`,
+      layer,
+    ]),
+  ];
+  for (const [slug, repo] of Object.entries(scenario.repos ?? {})) {
+    roots.push([`repos.${slug}.settings`, repo.settings], [`repos.${slug}.expect`, repo.expect]);
+  }
+  // Marker-label fixtures inside a pinned snapshot are declared data too.
+  return roots.flatMap(([path, root]) => markerMismatchesIn(root, path));
+}
+
+function markerMismatchesIn(value: unknown, path: string): string[] {
+  if (Array.isArray(value)) {
+    return value.flatMap((item, i) => markerMismatchesIn(item, `${path}[${i}]`));
+  }
+  if (typeof value !== "object" || value === null) {
+    return [];
+  }
+  const record = value as Record<string, unknown>;
+  const mismatches: string[] = [];
+  if (record.name === MARKER_LABEL) {
+    for (const field of ["color", "description"] as const) {
+      if (field in record && record[field] !== MARKER_LABEL_CONFIG[field]) {
+        mismatches.push(
+          `${path}.${field}: ${JSON.stringify(record[field])} != MARKER_LABEL_CONFIG's ${JSON.stringify(MARKER_LABEL_CONFIG[field])}`,
+        );
+      }
+    }
+  }
+  for (const [key, nested] of Object.entries(record)) {
+    mismatches.push(...markerMismatchesIn(nested, `${path}.${key}`));
+  }
+  return mismatches;
+}
+
+export function parseScenario(raw: unknown, sourcePath: string): Scenario {
+  const result = ScenarioSchema.safeParse(raw);
+  if (!result.success) {
+    const detail = result.error.issues
+      .map((issue) => `  ${issue.path.join(".") || "(root)"}: ${issue.message}`)
+      .join("\n");
+    throw new Error(`invalid scenario ${sourcePath}:\n${detail}`);
+  }
+  const markerMismatches = markerLabelFixtureMismatches(result.data as Scenario);
+  if (markerMismatches.length > 0) {
+    throw new Error(
+      `invalid scenario ${sourcePath}: marker-label fixture data drifted from MARKER_LABEL_CONFIG (src/report/issue-report.ts):\n  ${markerMismatches.join("\n  ")}`,
+    );
+  }
+  // The refines above prove the settings XOR the Scenario type declares.
+  return result.data as Scenario;
+}
+
+/**
+ * Every .yml under a directory. An unreadable corpus must never look empty: run.ts reports an empty
+ * unfiltered corpus and exits 0.
+ *   ENOENT             -> [] (a section may have no scenarios/ yet; test/schema-corpus.test.ts rejects the empty root)
+ *   any other failure  -> propagates naming the directory
+ */
+export function collectYmlFiles(dir: string): string[] {
+  const out: string[] = [];
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return out;
+    }
+    throw new Error(
+      `cannot read the scenario directory ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectYmlFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".yml")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+/** The section test mirror: <key>/ holds the section's tests, generators.ts, scenarios/, and its mock.ts (unless the fragment is one family-factory call in mock/sections.ts); test/layout.test.ts reads the root from here, so a move edits this line. */
+export const SECTIONS_TEST_ROOT = join(ROOT, "test", "sections");
+
+/**
+ * The curated corpus; run.ts and .github/scripts/check-endpoint-coverage.ts both read it, so they
+ * cannot disagree. The roots are not filtered by existence: an existsSync filter would silently drop
+ * a scenarios/ under a mode-000 <key>/, where collectYmlFiles fails loudly instead.
+ *   test/e2e/scenarios/             -> multi-section flows; a scenario exercising ONE section lives with that section
+ *   <sectionsDir>/<key>/scenarios/  -> every registered section, so a new section's first scenario needs no list edit
+ */
+export function scenarioRoots(sectionsDir: string = SECTIONS_TEST_ROOT): string[] {
+  return [
+    join(import.meta.dir, "scenarios"),
+    ...SECTION_KEYS.map((key) => join(sectionsDir, key, "scenarios")),
+  ];
+}
+
+/**
+ * Every scenario under `dirs`, sorted by path for a stable run order. Two files claiming one scenario
+ * name fail naming both: names key --scenario filtering and the failure artifacts.
+ */
+export function loadScenarios(dirs: readonly string[]): Scenario[] {
+  const sourceByName = new Map<string, string>();
+  return dirs
+    .flatMap((dir) => collectYmlFiles(dir))
+    .sort()
+    .map((path) => {
+      let raw: unknown;
+      try {
+        raw = parseYaml(readFileSync(path, "utf8"));
+      } catch (error) {
+        throw new Error(
+          `cannot parse scenario ${path} as YAML: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      const scenario = parseScenario(raw, path);
+      const previous = sourceByName.get(scenario.name);
+      if (previous !== undefined) {
+        throw new Error(
+          `duplicate scenario name "${scenario.name}": declared by both ${previous} and ${path}`,
+        );
+      }
+      sourceByName.set(scenario.name, path);
+      return scenario;
+    });
+}
